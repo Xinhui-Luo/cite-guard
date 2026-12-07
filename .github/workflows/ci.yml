@@ -1,4 +1,4 @@
-name: Unit Tests
+name: CI
 
 on:
   push:
@@ -8,11 +8,28 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
       - name: Run unit tests
-        run: python3 -m unittest discover -s tests -v
+        run: python -m unittest discover -s tests -v
+      - name: CLI smoke check
+        run: |
+          python scripts/cite_guard.py --help
+          python -c "import json, subprocess, sys; p = subprocess.run([sys.executable, 'scripts/cite_guard.py', '--offline', '--style', 'bibtex', '--json'], input='[1] R. E. Kalman, \"A New Approach to Linear Filtering,\" J. Basic Eng., 1960.\n', text=True, capture_output=True, check=True); data = json.loads(p.stdout); assert data['summary']['total'] == 1 and '@article' in data['bib_text']"

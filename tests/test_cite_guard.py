@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -725,6 +726,595 @@ class TestCiteGuard(unittest.TestCase):
                 rc_docx = cite_guard.main(["--file", str(bad_docx), "--offline"])
             self.assertEqual(rc_docx, 1)
             self.assertIn("[ERROR]", err4.getvalue())
+
+    # ------------------------------------------------------------------
+    # Batch 2 Regression Tests
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _make_fake_jp_repo(root: Path, preset_id: str, style_field: str | None, style_name: str, doi_req: bool) -> Path:
+        scripts_dir = root / "scripts"
+        scripts_dir.mkdir(parents=True, exist_ok=True)
+        cit_dict: dict[str, object] = {
+            "style_name": style_name,
+            "csl": "ieee",
+            "doi_required": doi_req,
+            "order": "citation-order",
+        }
+        if style_field is not None:
+            cit_dict["style"] = style_field
+        preset_payload = {
+            "id": preset_id,
+            "short_name": preset_id.upper(),
+            "citation": cit_dict,
+        }
+        (scripts_dir / "resolve_preset.py").write_text(
+            f"def find_preset(query):\n    return {preset_payload!r}\n",
+            encoding="utf-8",
+        )
+        return root
+
+    @staticmethod
+    def _write_raw_docx(path: Path, paragraphs: list[str]) -> None:
+        doc = ET.Element(cite_guard._w("document"))
+        body = ET.SubElement(doc, cite_guard._w("body"))
+        for txt in paragraphs:
+            p = ET.SubElement(body, cite_guard._w("p"))
+            r = ET.SubElement(p, cite_guard._w("r"))
+            t = ET.SubElement(r, cite_guard._w("t"))
+            t.text = txt
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", cite_guard.CONTENT_TYPES_XML)
+            zf.writestr("_rels/.rels", cite_guard.RELS_XML)
+            zf.writestr("word/document.xml", ET.tostring(doc, encoding="utf-8", xml_declaration=True))
+
+    def test_b2_1_journal_presets_discovery_symlink_env_no_cache_and_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            jp1 = self._make_fake_jp_repo(tmp_path / "jp1", "custom-a", "aiaa", "IEEE", True)
+            jp2 = self._make_fake_jp_repo(tmp_path / "jp2", "custom-b", "apa", "IEEE", False)
+
+            # 1. JOURNAL_PRESETS_DIR switching works without sys.modules['resolve_preset'] caching bug
+            #    and prioritizes explicit canonical cit['style'] over style_name/csl fallback
+            sys.modules.pop("resolve_preset", None)
+            with mock.patch.dict(os.environ, {"JOURNAL_PRESETS_DIR": str(jp1)}):
+                res1 = cite_guard.resolve_journal_citation_preset("anything")
+            self.assertEqual(res1["id"], "custom-a")
+            self.assertEqual(res1["style"], "aiaa")
+            self.assertTrue(res1["doi_required"])
+            self.assertNotIn("resolve_preset", sys.modules)
+
+            with mock.patch.dict(os.environ, {"JOURNAL_PRESETS_DIR": str(jp2)}):
+                res2 = cite_guard.resolve_journal_citation_preset("anything")
+            self.assertEqual(res2["id"], "custom-b")
+            self.assertEqual(res2["style"], "apa")
+            self.assertFalse(res2["doi_required"])
+            self.assertNotIn("resolve_preset", sys.modules)
+
+            # 2. Un-resolved symlink sibling discovery (~/.agents/skills/cite-guard -> real_repo)
+            real_cg = tmp_path / "real-src" / "cite-guard"
+            (real_cg / "scripts").mkdir(parents=True)
+            real_script = real_cg / "scripts" / "cite_guard.py"
+            real_script.write_text("# stub\n", encoding="utf-8")
+
+            skills_dir = tmp_path / "fake-skills"
+            skills_dir.mkdir()
+            symlink_cg = skills_dir / "cite-guard"
+            try:
+                symlink_cg.symlink_to(real_cg, target_is_directory=True)
+            except OSError:
+                if os.name != "nt":
+                    raise
+            sibling_jp = self._make_fake_jp_repo(skills_dir / "journal-presets", "sym-jp", "harvard", "Harvard", False)
+
+            with mock.patch.dict(os.environ, {"JOURNAL_PRESETS_DIR": ""}, clear=False), mock.patch.object(
+                cite_guard, "__file__", str(symlink_cg / "scripts" / "cite_guard.py")
+            ), mock.patch.object(cite_guard, "REPO_ROOT", real_cg), mock.patch.object(
+                Path, "home", return_value=tmp_path / "empty-home"
+            ):
+                found = cite_guard.find_journal_presets_repo()
+            self.assertEqual(found, sibling_jp)
+
+            # 3. AI Agent skills dir discovery (~/.agents/skills/journal-presets)
+            fake_home = tmp_path / "agent-home"
+            agent_jp = self._make_fake_jp_repo(
+                fake_home / ".agents" / "skills" / "journal-presets", "agent-jp", "gbt7714", "GB/T 7714", False
+            )
+            with mock.patch.dict(os.environ, {"JOURNAL_PRESETS_DIR": ""}, clear=False), mock.patch.object(
+                cite_guard, "__file__", str(real_script)
+            ), mock.patch.object(cite_guard, "REPO_ROOT", real_cg), mock.patch.object(
+                Path, "home", return_value=fake_home
+            ):
+                found_agent = cite_guard.find_journal_presets_repo()
+            self.assertEqual(found_agent, agent_jp)
+
+        # 4. Standalone built-in alias resolution when journal-presets repo is unavailable
+        with mock.patch.object(cite_guard, "find_journal_presets_repo", return_value=None):
+            self.assertEqual(cite_guard.resolve_journal_citation_preset("JGCD")["id"], "aiaa-jgcd")
+            self.assertTrue(cite_guard.resolve_journal_citation_preset("JGCD")["doi_required"])
+            self.assertEqual(cite_guard.resolve_journal_citation_preset("TRO")["id"], "ieee-tro")
+            self.assertEqual(cite_guard.resolve_journal_citation_preset("TAC")["id"], "ieee-tac")
+            self.assertEqual(cite_guard.resolve_journal_citation_preset("HKXB")["id"], "hkxb-cn")
+            self.assertEqual(cite_guard.resolve_journal_citation_preset("航空学报")["id"], "hkxb-cn")
+            self.assertEqual(cite_guard.resolve_journal_citation_preset("自动化学报")["id"], "aas-cn")
+            self.assertEqual(cite_guard.resolve_journal_citation_preset("thesis")["id"], "cn-thesis-default")
+            self.assertEqual(cite_guard.resolve_journal_citation_preset("cn-thesis")["id"], "cn-thesis-default")
+
+    def test_b2_2_docx_numbered_headings_stop_sections_and_no_heading_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # Numbered/spaced headings + trailing stop sections
+            heading_cases = [
+                ("7. 参考文献", "致谢"),
+                ("5 References", "Acknowledgements"),
+                ("参 考 文 献", "作者简介：张三，博士研究生。"),
+                ("References:", "Appendix A: Proof of Theorem 1"),
+                ("Bibliography", "Biography"),
+            ]
+            for idx, (ref_heading, stop_heading) in enumerate(heading_cases):
+                docx_path = tmp_path / f"case_{idx}.docx"
+                self._write_raw_docx(
+                    docx_path,
+                    [
+                        "1. Introduction",
+                        "This manuscript studies quadrotor trajectory tracking.",
+                        ref_heading,
+                        "[1] KALMAN R E. A New Approach to Linear Filtering[J]. Journal of Basic Engineering, 1960, 82(1): 35-45.",
+                        "[2] 张三, 李四. 无人机鲁棒轨迹跟踪控制[J]. 航空学报, 2024, 45(3): 120-132.",
+                        stop_heading,
+                        "This trailing content must NOT be parsed as a reference.",
+                        "[99] Not a real reference inside trailing section.",
+                    ],
+                )
+                parsed = cite_guard.parse_docx_references(docx_path)
+                self.assertEqual(len(parsed), 2, f"Failed for heading={ref_heading!r}, stop={stop_heading!r}")
+                self.assertEqual(parsed[0].year, "1960")
+                self.assertEqual(parsed[1].year, "2024")
+
+            # No heading found: must ONLY extract numbered reference lines, NOT body prose
+            no_head_docx = tmp_path / "no_heading.docx"
+            self._write_raw_docx(
+                no_head_docx,
+                [
+                    "Abstract: This paper investigates autonomous drone flight.",
+                    "In [1], the authors introduced linear filtering.",
+                    "[1] KALMAN R E. Linear Filtering[J]. J. Basic Eng., 1960.",
+                    "【2】 张三. 无人机控制[J]. 航空学报, 2024.",
+                    "（3） 李四. 飞行器导航[J]. 宇航学报, 2023.",
+                    "This concluding paragraph is not a reference.",
+                ],
+            )
+            parsed_nh = cite_guard.parse_docx_references(no_head_docx)
+            self.assertEqual(len(parsed_nh), 3)
+            self.assertEqual(parsed_nh[0].year, "1960")
+            self.assertEqual(parsed_nh[1].authors, ["张三"])
+            self.assertEqual(parsed_nh[2].authors, ["李四"])
+
+    def test_b2_3_bibtex_corporate_authors_latex_accents_comments_and_escaping(self) -> None:
+        bib = r"""
+% @article{line_commented_out, title = {Should be ignored}, year = {2020}}
+@comment{
+  @article{comment_block_entry,
+    title = {Must be skipped even with {nested} braces},
+    year = {2021}
+  }
+}
+@techreport{nasa1969apollo,
+  % year = {1999},
+  author = {{National Aeronautics and Space Administration} and M{\"u}ller, Hans and Garc{\'i}a, Jos{\'e}},
+  title = {Guidance \& Navigation: 100\% Robust Fran{\c{c}}ais, Espa{\~n}ol, Alcal{\`a}, Na\"ive~Control},
+  institution = {NASA Langley Research Center},
+  year = {1969},
+  pages = {10-25},
+  url = {https://ntrs.nasa.gov/citations/1969_01%20test}
+}
+@misc{ros2spec,
+  author = {{NASA}},
+  title = {ROS 2 Specification},
+  howpublished = {\url{https://docs.ros.org/en/humble/}},
+  year = {2023}
+}
+@book{edited2022,
+  editor = {Alvarez, Mar\'ia and Ren\'e, L.},
+  title = {Handbook of Control},
+  publisher = {Springer & Verlag},
+  year = {2022}
+}
+"""
+        refs = cite_guard.parse_bibtex(bib)
+        self.assertEqual(len(refs), 3)
+
+        tr = refs[0]
+        self.assertEqual(tr.citekey, "nasa1969apollo")
+        self.assertEqual(len(tr.authors), 3)
+        self.assertEqual(tr.authors[0], "{National Aeronautics and Space Administration}")
+        self.assertEqual(tr.authors[1], "Müller, Hans")
+        self.assertEqual(tr.authors[2], "García, José")
+        self.assertIn("Guidance & Navigation: 100% Robust Français, Español, Alcalà, Naïve Control", tr.title)
+        self.assertEqual(tr.venue, "NASA Langley Research Center")
+        self.assertEqual(tr.year, "1969")
+        self.assertEqual(tr.url, "https://ntrs.nasa.gov/citations/1969_01%20test")
+
+        # Corporate author formatting across all styles (never scrambled into initials!)
+        self.assertIn("National Aeronautics and Space Administration, MÜLLER H, GARCÍA J", cite_guard.format_gbt7714(tr))
+        self.assertIn("National Aeronautics and Space Administration, H. Müller, and J. García", cite_guard.format_ieee(tr))
+        self.assertIn("National Aeronautics and Space Administration, H. Müller, and J. García", cite_guard.format_aiaa(tr))
+        self.assertIn("National Aeronautics and Space Administration, Müller, H. and García, J.", cite_guard.format_harvard_apa(tr, style="harvard"))
+
+        misc_r = refs[1]
+        self.assertEqual(misc_r.authors, ["{NASA}"])
+        self.assertEqual(misc_r.url, "https://docs.ros.org/en/humble/")
+        self.assertIn("[1] NASA,", cite_guard.format_ieee(cite_guard.Reference(index=1, authors=["{NASA}"], title="Spec", year="2023")))
+
+        book_r = refs[2]
+        self.assertEqual(book_r.authors, ["Alvarez, María", "René, L."])
+        self.assertEqual(book_r.publisher, "Springer & Verlag")
+
+        # BibTeX export: escaping %, &, _, #, $ (not doi/url), publisher, url, eprint/archivePrefix, school/institution, -- pages, citekey via _parse_author_name
+        phd = cite_guard.Reference(
+            index=1,
+            entry_type="phdthesis",
+            authors=["VAN DER BERG A B"],
+            title="H_inf 100% Control #1 ($50 & up)",
+            venue="MIT Aero/Astro",
+            publisher="MIT Press & Co",
+            year="2024",
+            pages="35-45",
+            doi="10.1109/TRO_2024.0001",
+            arxiv_id="2401.12345",
+            url="https://example.com/a_b?x=1&y=2#sec%201",
+        )
+        bib_out = cite_guard.format_bibtex_list([tr, phd])
+        self.assertIn("institution = {NASA Langley Research Center},", bib_out)
+        self.assertIn("author = {{National Aeronautics and Space Administration} and", bib_out)
+        self.assertIn("@phdthesis{vanderberg2024hinf,", bib_out)
+        self.assertIn(r"title = {H\_inf 100\% Control \#1 (\$50 \& up)},", bib_out)
+        self.assertIn("school = {MIT Aero/Astro},", bib_out)
+        self.assertIn(r"publisher = {MIT Press \& Co},", bib_out)
+        self.assertIn("pages = {35--45},", bib_out)
+        self.assertIn("doi = {10.1109/TRO_2024.0001},", bib_out)
+        self.assertIn("eprint = {2401.12345},", bib_out)
+        self.assertIn("archivePrefix = {arXiv},", bib_out)
+        self.assertIn("url = {https://example.com/a_b?x=1&y=2#sec%201},", bib_out)
+
+    def test_b2_4_plain_text_arxiv_pre2007_double_dash_cn_markers_and_md_slicing(self) -> None:
+        # 1. https://arxiv.org/abs/... and pre-2007 arXiv IDs (cs/0112017)
+        r_url_arxiv = cite_guard.parse_plain_reference_line(
+            '[1] J. Smith, "Modern Control," 2023. https://arxiv.org/abs/2301.07041v2', 1
+        )
+        self.assertEqual(r_url_arxiv.arxiv_id, "2301.07041v2")
+        self.assertEqual(r_url_arxiv.year, "2023")
+        self.assertEqual(r_url_arxiv.url, "https://arxiv.org/abs/2301.07041v2")
+
+        r_pre2007 = cite_guard.parse_plain_reference_line(
+            '[2] A. Doe, "Early Distributed Algorithms," 2001. https://arxiv.org/abs/cs/0112017', 2
+        )
+        self.assertEqual(r_pre2007.arxiv_id, "cs/0112017")
+        self.assertEqual(r_pre2007.year, "2001")
+
+        # 2. Double-dash pp. 100--115 + 【1】 / （2） markers
+        r_dd = cite_guard.parse_plain_reference_line(
+            '【1】 J. Smith, "Double Dash Pages," IEEE TAC, vol. 68, pp. 100--115, 2023.', 1
+        )
+        self.assertEqual(r_dd.authors, ["J. Smith"])
+        self.assertEqual(r_dd.pages, "100-115")
+
+        r_cn_paren = cite_guard.parse_plain_reference_line(
+            "（2） 张三. 无人机控制[J]. 航空学报, 2024, 45(3): 100--115.", 2
+        )
+        self.assertEqual(r_cn_paren.authors, ["张三"])
+        self.assertEqual(r_cn_paren.pages, "100-115")
+
+        # 3. Markdown document ## References / ## 参考文献 section slicing
+        md_en = """# Quadrotor Control Paper
+
+## 1. Introduction
+This paragraph is manuscript prose and must not become a reference.
+
+## References
+[1] J. Smith, "Control One," IEEE TAC, 2023.
+[2] A. Doe, "Control Two," Automatica, 2022.
+
+## Appendix
+Proof of Theorem 1 goes here.
+"""
+        refs_en = cite_guard.parse_plain_text(md_en)
+        self.assertEqual(len(refs_en), 2)
+        self.assertEqual(refs_en[0].title, "Control One")
+        self.assertEqual(refs_en[1].title, "Control Two")
+
+        md_zh = """# 无人机论文
+
+正文内容，不应被解析为参考文献。
+
+## 参考文献
+[1] 张三. 飞行控制[J]. 航空学报, 2024.
+
+## 致谢
+感谢资助。
+"""
+        refs_zh = cite_guard.parse_plain_text(md_zh)
+        self.assertEqual(len(refs_zh), 1)
+        self.assertEqual(refs_zh[0].title, "飞行控制")
+
+    def test_b2_5_linter_cn_fullwidth_cjk_dup_doi_norm_and_doi_flag_separation(self) -> None:
+        # 1. Chinese full-width punctuation inside Chinese reference + short CJK dup (>=4 chars) + DOI URL normalization
+        r1 = cite_guard.Reference(
+            index=1,
+            raw_text="[1] 张三. 飞行控制[J]. 航空学报，2024（3）：10-20。",
+            title="飞行控制",
+            authors=["张三"],
+            venue="航空学报",
+            year="2024",
+            doi="https://doi.org/10.1109/TAC.2024.0001",
+        )
+        r2 = cite_guard.Reference(
+            index=2,
+            raw_text="[2] 李四. 飞行控制[J]. 航空学报, 2024.",
+            title="飞行控制",
+            authors=["李四"],
+            venue="航空学报",
+            year="2024",
+            doi="http://dx.doi.org/10.1109/tac.2024.0001",
+        )
+        r3 = cite_guard.Reference(
+            index=3,
+            raw_text="[3] 王五. 无人机[J]. 航空学报, 2024.",
+            title="无人机",
+            authors=["王五"],
+            venue="航空学报",
+            year="2024",
+        )
+        r4 = cite_guard.Reference(
+            index=4,
+            raw_text="[4] 赵六. 无人机[J]. 航空学报, 2024.",
+            title="无人机",
+            authors=["赵六"],
+            venue="航空学报",
+            year="2024",
+        )
+        cite_guard.lint_references([r1, r2, r3, r4], doi_required=False)
+        self.assertTrue(any("Full-width Chinese punctuation" in w and "GB/T 7714" in w for w in r1.lint_warnings))
+        self.assertTrue(any("Duplicate DOI" in w for w in r2.lint_warnings))
+        self.assertTrue(any("Duplicate title" in w for w in r2.lint_warnings))
+        self.assertFalse(any("Duplicate title" in w for w in r4.lint_warnings))
+
+        # 2. Separate --doi (display DOI) from doi_required (journal mandate warning)
+        with tempfile.TemporaryDirectory() as tmp:
+            bib_file = Path(tmp) / "nodoi.bib"
+            bib_file.write_text(
+                """@article{a2024,
+  author = {John Smith},
+  title = {Control Without DOI},
+  journal = {IEEE TAC},
+  year = {2024}
+}
+@article{b2024,
+  author = {Alice Doe},
+  title = {Control With DOI},
+  journal = {IEEE TAC},
+  year = {2024},
+  doi = {10.1109/TAC.2024.0002}
+}
+""",
+                encoding="utf-8",
+            )
+            out_doi = io.StringIO()
+            with redirect_stdout(out_doi):
+                rc1 = cite_guard.main(["--file", str(bib_file), "--offline", "--style", "ieee", "--doi", "--json"])
+            self.assertEqual(rc1, 0)
+            p1 = json.loads(out_doi.getvalue())
+            # Shows DOI for entry 2, but does NOT warn "Missing DOI (required by target journal)" for entry 1
+            self.assertIn("doi: 10.1109/TAC.2024.0002", p1["formatted"][1])
+            self.assertFalse(any("Missing DOI" in w for w in p1["references"][0]["lint_warnings"]))
+
+            out_jp = io.StringIO()
+            with redirect_stdout(out_jp):
+                rc2 = cite_guard.main(["--file", str(bib_file), "--offline", "--journal", "aiaa-jgcd", "--json"])
+            self.assertEqual(rc2, 0)
+            p2 = json.loads(out_jp.getvalue())
+            self.assertTrue(any("Missing DOI (required by target journal)" in w for w in p2["references"][0]["lint_warnings"]))
+
+    def test_b2_6_online_metadata_jats_multiyear_singlepage_and_arxiv_doi(self) -> None:
+        # 1. Crossref JATS/HTML tag stripping + multi-year published-print / published-online / issued
+        cr_msg = {
+            "title": ["<i>In Situ</i> H<sub>2</sub>O &amp; Optimal Control"],
+            "author": [{"given": "John", "family": "Smith"}],
+            "container-title": ["IEEE <i>TAC</i> &amp; Automation"],
+            "published-print": {"date-parts": [[2024, 2, 1]]},
+            "published-online": {"date-parts": [[2023, 11, 5]]},
+            "issued": {"date-parts": [[2023, 11, 5]]},
+            "DOI": "10.1109/TAC.2023.12345",
+        }
+        meta = cite_guard._extract_crossref_meta(cr_msg)
+        self.assertEqual(meta["title"], "In Situ H2O & Optimal Control")
+        self.assertEqual(meta["venue"], "IEEE TAC & Automation")
+        self.assertEqual(meta["year"], "2024")
+        self.assertEqual(meta["years"], ["2024", "2023"])
+
+        # Citing online year (2023) MUST verify against multi-year Crossref metadata without false MISMATCH
+        r_online_yr = cite_guard.Reference(
+            index=1,
+            title="In Situ H2O & Optimal Control",
+            authors=["J. Smith"],
+            year="2023",
+            doi="10.1109/TAC.2023.12345",
+        )
+        with mock.patch.object(cite_guard, "_lookup_crossref_doi", return_value={**meta, "_source": "crossref-doi"}):
+            cite_guard.verify_reference(r_online_yr)
+        self.assertEqual(r_online_yr.status, "VERIFIED")
+
+        # Wrong year (2019) still triggers MISMATCH
+        r_wrong_yr = cite_guard.Reference(
+            index=2,
+            title="In Situ H2O & Optimal Control",
+            authors=["J. Smith"],
+            year="2019",
+            doi="10.1109/TAC.2023.12345",
+        )
+        with mock.patch.object(cite_guard, "_lookup_crossref_doi", return_value={**meta, "_source": "crossref-doi"}):
+            cite_guard.verify_reference(r_wrong_yr)
+        self.assertEqual(r_wrong_yr.status, "MISMATCH")
+
+        # 2. OpenAlex HTML stripping + single-page "110850-110850" deduplication
+        oa_resp = {
+            "results": [
+                {
+                    "display_name": "Robust <i>H</i><sub>&infin;</sub> &amp; MPC Control",
+                    "authorships": [{"author": {"display_name": "John Smith"}}],
+                    "primary_location": {"source": {"display_name": "Aerospace Science &amp; Technology"}},
+                    "biblio": {"volume": "140", "issue": "1", "first_page": "110850", "last_page": "110850"},
+                    "publication_year": 2024,
+                    "doi": "https://doi.org/10.1016/j.ast.2024.110850",
+                }
+            ]
+        }
+        with mock.patch.object(cite_guard, "_http_get_json", return_value=oa_resp):
+            oa_meta = cite_guard._lookup_openalex_title("Robust H∞ & MPC Control")
+        assert oa_meta is not None
+        self.assertEqual(oa_meta["title"], "Robust H∞ & MPC Control")
+        self.assertEqual(oa_meta["venue"], "Aerospace Science & Technology")
+        self.assertEqual(oa_meta["pages"], "110850")
+
+        # 3. 10.48550/arXiv.* DOI routes directly to _lookup_arxiv (not Crossref)
+        arxiv_meta = {
+            "title": "Attention Is All You Need",
+            "authors": ["Ashish Vaswani"],
+            "venue": "arXiv preprint arXiv:1706.03762",
+            "year": "2017",
+            "volume": "",
+            "issue": "",
+            "pages": "",
+            "doi": "10.48550/arXiv.1706.03762",
+            "publisher": "arXiv",
+            "_source": "arxiv",
+        }
+        r_arxiv_doi = cite_guard.Reference(
+            index=3,
+            title="Attention Is All You Need",
+            authors=["A. Vaswani"],
+            year="2017",
+            doi="https://doi.org/10.48550/arXiv.1706.03762",
+        )
+        with mock.patch.object(cite_guard, "_lookup_crossref_doi") as m_cr, mock.patch.object(
+            cite_guard, "_lookup_arxiv", return_value=arxiv_meta
+        ) as m_ax:
+            cite_guard.verify_reference(r_arxiv_doi)
+        m_cr.assert_not_called()
+        m_ax.assert_called_once_with("1706.03762")
+        self.assertEqual(r_arxiv_doi.status, "VERIFIED")
+        self.assertEqual(r_arxiv_doi.arxiv_id, "1706.03762")
+
+    def test_b2_7_cli_tty_bibtex_json_md_escape_and_formatter_fixes(self) -> None:
+        # 1. Interactive TTY without --file returns helpful usage error (code 1)
+        fake_tty = mock.MagicMock()
+        fake_tty.isatty.return_value = True
+        err_buf = io.StringIO()
+        with mock.patch.object(sys, "stdin", fake_tty), redirect_stderr(err_buf):
+            rc_tty = cite_guard.main(["--offline"])
+        self.assertEqual(rc_tty, 1)
+        self.assertIn("[ERROR]", err_buf.getvalue())
+        self.assertIn("--file", err_buf.getvalue())
+
+        # 2. --style bibtex --json includes "bib_text"
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = Path(tmp) / "in.txt"
+            txt.write_text('[1] R. E. Kalman, "Linear Filtering," J. Basic Eng., 1960.\n', encoding="utf-8")
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc_bib = cite_guard.main(["--file", str(txt), "--offline", "--style", "bibtex", "--json"])
+            self.assertEqual(rc_bib, 0)
+            payload = json.loads(out_buf.getvalue())
+            self.assertIn("bib_text", payload)
+            self.assertIn("@article{", payload["bib_text"])
+            self.assertIn("Linear Filtering", payload["bib_text"])
+
+        # 3. Markdown audit table escapes | and newlines
+        r_pipe = cite_guard.Reference(
+            index=1,
+            title="A | B\nSecond Line",
+            status="MISMATCH",
+            diffs=["Conflict | detail\nline2"],
+        )
+        md = cite_guard.render_audit_markdown([r_pipe], style="gbt7714")
+        table_rows = [ln for ln in md.splitlines() if ln.startswith("| 1 |")]
+        self.assertEqual(len(table_rows), 1)
+        self.assertIn(r"A \| B Second Line", table_rows[0])
+        self.assertIn(r"Conflict \| detail line2", table_rows[0])
+
+        # 4. GB/T 7714: authorless Chinese -> 佚名, [M] includes publisher, [EB/OL] includes url
+        r_cn_anon = cite_guard.Reference(index=1, title="无人机集群协同控制", venue="航空学报", year="2024")
+        self.assertTrue(cite_guard.format_gbt7714(r_cn_anon).startswith("[1] 佚名."))
+
+        r_book = cite_guard.Reference(
+            index=2,
+            entry_type="book",
+            authors=["Weiping Li"],
+            title="Applied Nonlinear Control",
+            publisher="Prentice Hall",
+            year="1991",
+            pages="10-30",
+        )
+        self.assertEqual(
+            cite_guard.format_gbt7714(r_book),
+            "[2] LI W. Applied Nonlinear Control[M]. Prentice Hall, 1991: 10-30.",
+        )
+
+        r_web = cite_guard.Reference(
+            index=3,
+            entry_type="misc",
+            authors=["ZHANG S"],
+            title="ROS 2 Specification",
+            year="2023",
+            url="https://docs.ros.org",
+        )
+        self.assertEqual(
+            cite_guard.format_gbt7714(r_web),
+            "[3] ZHANG S. ROS 2 Specification[EB/OL]. 2023. https://docs.ros.org",
+        )
+
+        # 5. IEEE @inproceedings adds "in " (without doubling) + IEEE/AIAA empty year/pages have no trailing comma
+        r_conf = cite_guard.Reference(
+            index=1,
+            entry_type="inproceedings",
+            authors=["John Smith"],
+            title="Optimal Control",
+            venue="Proc. IEEE ICRA",
+            pages="100-105",
+            year="2023",
+        )
+        self.assertEqual(
+            cite_guard.format_ieee(r_conf),
+            '[1] J. Smith, "Optimal Control," in Proc. IEEE ICRA, pp. 100-105, 2023.',
+        )
+        r_conf_already_in = cite_guard.Reference(
+            index=2,
+            entry_type="inproceedings",
+            authors=["John Smith"],
+            title="Optimal Control",
+            venue="In Proc. IEEE ICRA",
+            year="2023",
+        )
+        self.assertNotIn("in In", cite_guard.format_ieee(r_conf_already_in))
+
+        r_no_yr = cite_guard.Reference(index=3, authors=["John Smith"], title="No Year Paper", venue="IEEE TAC", pages="10-20")
+        ieee_no_yr = cite_guard.format_ieee(r_no_yr)
+        self.assertTrue(ieee_no_yr.endswith("pp. 10-20."))
+        self.assertFalse(ieee_no_yr.endswith(","))
+
+        r_no_pg = cite_guard.Reference(
+            index=4, authors=["John Smith"], title="No Pages Paper", venue="AIAA Journal", year="2024", doi="10.2514/1.J00001"
+        )
+        aiaa_no_pg = cite_guard.format_aiaa(r_no_pg)
+        self.assertEqual(
+            aiaa_no_pg,
+            '[4] J. Smith, "No Pages Paper," AIAA Journal, 2024. https://doi.org/10.2514/1.J00001',
+        )
+
+        r_bare = cite_guard.Reference(index=5, authors=["John Smith"], title="Title Only")
+        self.assertEqual(cite_guard.format_ieee(r_bare), '[5] J. Smith, "Title Only."')
+        self.assertEqual(cite_guard.format_aiaa(r_bare), '[5] J. Smith, "Title Only."')
 
 
 if __name__ == "__main__":

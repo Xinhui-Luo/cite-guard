@@ -12,6 +12,8 @@ from __future__ import annotations
 import argparse
 import contextvars
 import difflib
+import html
+import importlib.util
 import json
 import os
 import re
@@ -27,7 +29,7 @@ from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
 
-for _stream in (sys.stdout, sys.stderr):
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         try:
             _stream.reconfigure(encoding="utf-8")
@@ -44,10 +46,18 @@ ET.register_namespace("w", W_NS)
 USER_AGENT = "cite-guard/1.0 (https://github.com/Xinhui-Luo/cite-guard; academic-citation-verifier)"
 
 DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)\b")
-ARXIV_RE = re.compile(r"(?:arXiv[:\s]*)(\d{4}\.\d{4,5}(?:v\d+)?)", re.IGNORECASE)
+ARXIV_RE = re.compile(
+    r"(?:(?:https?://)?arxiv\.org/(?:abs|pdf)/|arXiv[:\s]+)"
+    r"((?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Za-z-]+)?/\d{7})(?:v\d+)?)(?:\.pdf)?"
+    r"|arXiv(\d{4}\.\d{4,5}(?:v\d+)?)",
+    re.IGNORECASE,
+)
+_ARXIV_DOI_RE = re.compile(r"^10\.48550/arXiv\.(.+)$", re.IGNORECASE)
+URL_RE = re.compile(r"\b(https?://[^\s<>\"'\]\)】）]+)", re.IGNORECASE)
 YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 _NAME_PARTICLES = frozenset(
     {"van", "von", "de", "del", "della", "der", "den", "da", "di", "du", "la", "le", "lo", "st", "st.", "ter", "ten"}
 )
@@ -55,15 +65,78 @@ _NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv"})
 _LATIN_EXTRA_FOLD = str.maketrans({"ø": "o", "Ø": "O", "ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "ß": "ss"})
 _HTTP_ERRORS: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar("_HTTP_ERRORS", default=None)
 
+_CANONICAL_CITATION_STYLES = frozenset({"gbt7714", "ieee", "aiaa", "elsevier-num", "harvard", "apa"})
+
+_SECTION_NUM_PREFIX = (
+    r"(?:#+\s*)?"
+    r"(?:第[一二三四五六七八九十百\d]+[章节部分]\s*|"
+    r"(?:[IVXLCDM]+|\d+(?:\.\d+)*)(?:[.、]\s*|\s+))?"
+)
+_REF_HEADING_RE = re.compile(
+    r"^" + _SECTION_NUM_PREFIX + r"(?:references|bibliography|参\s*考\s*文\s*献)\s*[:：]?\s*$",
+    re.IGNORECASE,
+)
+_REF_STOP_HEADING_RE = re.compile(
+    r"^" + _SECTION_NUM_PREFIX + r"(?:"
+    r"(?:致\s*谢|鸣\s*谢|acknowledg(?:e)?ments?|(?:author\s+|short\s+)?biograph(?:y|ies))\s*[:：]?\s*$"
+    r"|(?:作\s*者\s*简\s*介|第一作者简介)\s*(?:[:：].*)?$"
+    r"|appendi(?:x|ces)(?:\s*$|\s+[A-Z0-9]+(?:\b.*)?$|\s*[:：.\-—].*$)"
+    r"|附\s*录(?:\s*$|\s*[A-Za-z0-9一二三四五六七八九十]+.*$|\s*[:：.\-—].*$)"
+    r")",
+    re.IGNORECASE,
+)
+_NUMBERED_REF_RE = re.compile(r"^(?:[\[\(【（]\d+[\]\)】）]\s*|\d+[.、\)]\s+)")
+
 BUILTIN_JOURNAL_CIT_PRESETS: dict[str, dict[str, Any]] = {
     "cn-thesis-default": {"id": "cn-thesis-default", "style": "gbt7714", "doi_required": False, "order": "citation-order"},
     "hkxb-cn": {"id": "hkxb-cn", "style": "gbt7714", "doi_required": False, "order": "citation-order"},
     "aas-cn": {"id": "aas-cn", "style": "gbt7714", "doi_required": False, "order": "citation-order"},
+    "yhxb-cn": {"id": "yhxb-cn", "style": "gbt7714", "doi_required": False, "order": "citation-order"},
+    "robot-cn": {"id": "robot-cn", "style": "gbt7714", "doi_required": False, "order": "citation-order"},
     "ieee-tro": {"id": "ieee-tro", "style": "ieee", "doi_required": False, "order": "citation-order"},
     "ieee-tac": {"id": "ieee-tac", "style": "ieee", "doi_required": False, "order": "citation-order"},
+    "ieee-ral": {"id": "ieee-ral", "style": "ieee", "doi_required": False, "order": "citation-order"},
+    "ieee-tcst": {"id": "ieee-tcst", "style": "ieee", "doi_required": False, "order": "citation-order"},
+    "ieee-taes": {"id": "ieee-taes", "style": "ieee", "doi_required": False, "order": "citation-order"},
     "aiaa-jgcd": {"id": "aiaa-jgcd", "style": "aiaa", "doi_required": True, "order": "citation-order"},
     "automatica": {"id": "automatica", "style": "harvard", "doi_required": False, "order": "alphabetical"},
     "ast": {"id": "ast", "style": "elsevier-num", "doi_required": True, "order": "citation-order"},
+}
+
+BUILTIN_JOURNAL_ALIASES: dict[str, str] = {
+    "thesis": "cn-thesis-default",
+    "cn-thesis": "cn-thesis-default",
+    "学位论文": "cn-thesis-default",
+    "毕业论文": "cn-thesis-default",
+    "gbt7714": "cn-thesis-default",
+    "gb/t 7714": "cn-thesis-default",
+    "hkxb": "hkxb-cn",
+    "航空学报": "hkxb-cn",
+    "aas": "aas-cn",
+    "自动化学报": "aas-cn",
+    "yhxb": "yhxb-cn",
+    "宇航学报": "yhxb-cn",
+    "robot": "robot-cn",
+    "机器人": "robot-cn",
+    "tro": "ieee-tro",
+    "t-ro": "ieee-tro",
+    "ieee t-ro": "ieee-tro",
+    "ieee transactions on robotics": "ieee-tro",
+    "tac": "ieee-tac",
+    "ieee tac": "ieee-tac",
+    "ieee transactions on automatic control": "ieee-tac",
+    "ral": "ieee-ral",
+    "ra-l": "ieee-ral",
+    "ieee ra-l": "ieee-ral",
+    "tcst": "ieee-tcst",
+    "ieee tcst": "ieee-tcst",
+    "taes": "ieee-taes",
+    "ieee taes": "ieee-taes",
+    "jgcd": "aiaa-jgcd",
+    "aiaa jgcd": "aiaa-jgcd",
+    "journal of guidance, control, and dynamics": "aiaa-jgcd",
+    "aut": "automatica",
+    "aerospace science and technology": "ast",
 }
 
 
@@ -98,15 +171,24 @@ class Reference:
 
 
 def find_journal_presets_repo() -> Path | None:
-    env_dir = os.environ.get("JOURNAL_PRESETS_DIR")
-    candidates = []
+    env_dir = (os.environ.get("JOURNAL_PRESETS_DIR") or "").strip()
+    candidates: list[Path] = []
     if env_dir:
-        candidates.append(Path(env_dir))
+        candidates.append(Path(env_dir).expanduser())
+    # Un-resolved symlink sibling (e.g., ~/.agents/skills/cite-guard/scripts/cite_guard.py -> ~/.agents/skills/journal-presets)
+    unresolved_sibling = Path(os.path.abspath(__file__)).parent.parent.parent / "journal-presets"
+    home = Path.home()
     candidates.extend(
         [
+            unresolved_sibling,
             REPO_ROOT.parent / "journal-presets",
             REPO_ROOT / "journal-presets",
-            Path.home() / "journal-presets",
+            home / ".agents" / "skills" / "journal-presets",
+            home / ".mirasim" / "skills" / "journal-presets",
+            home / ".claude" / "skills" / "journal-presets",
+            home / ".gemini" / "config" / "skills" / "journal-presets",
+            home / ".codex" / "skills" / "journal-presets",
+            home / "journal-presets",
         ]
     )
     for c in candidates:
@@ -115,17 +197,29 @@ def find_journal_presets_repo() -> Path | None:
     return None
 
 
+def _load_resolve_preset_module(jp_repo: Path) -> Any:
+    script_path = jp_repo / "scripts" / "resolve_preset.py"
+    mod_name = f"_cite_guard_resolve_preset_{abs(hash(str(script_path.resolve())))}"
+    spec = importlib.util.spec_from_file_location(mod_name, script_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load resolve_preset.py from {script_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def resolve_journal_citation_preset(query: str) -> dict[str, Any]:
     jp_repo = find_journal_presets_repo()
     if jp_repo is not None:
-        sys.path.insert(0, str(jp_repo / "scripts"))
-        try:
-            import resolve_preset  # type: ignore
-
-            preset = resolve_preset.find_preset(query)
-            cit = preset.get("citation", {})
-            style_raw = (cit.get("style_name", "") + " " + cit.get("csl", "")).lower()
-            if "7714" in style_raw:
+        resolve_preset = _load_resolve_preset_module(jp_repo)
+        preset = resolve_preset.find_preset(query)
+        cit = preset.get("citation", {})
+        canonical_style = str(cit.get("style") or "").strip().lower()
+        if canonical_style in _CANONICAL_CITATION_STYLES:
+            style = canonical_style
+        else:
+            style_raw = (canonical_style + " " + str(cit.get("style_name", "")) + " " + str(cit.get("csl", ""))).lower()
+            if "7714" in style_raw or "gbt" in style_raw:
                 style = "gbt7714"
             elif "aiaa" in style_raw:
                 style = "aiaa"
@@ -139,20 +233,20 @@ def resolve_journal_citation_preset(query: str) -> dict[str, Any]:
                 style = "elsevier-num"
             else:
                 style = "ieee"
-            return {
-                "id": preset.get("id", query),
-                "short_name": preset.get("short_name", query),
-                "style": style,
-                "doi_required": bool(cit.get("doi_required", False)),
-                "order": cit.get("order", "citation-order"),
-            }
-        finally:
-            if str(jp_repo / "scripts") in sys.path:
-                sys.path.remove(str(jp_repo / "scripts"))
+        return {
+            "id": preset.get("id", query),
+            "short_name": preset.get("short_name", query),
+            "style": style,
+            "doi_required": bool(cit.get("doi_required", False)),
+            "order": cit.get("order", "citation-order"),
+        }
 
     q = query.strip().lower()
     if q in BUILTIN_JOURNAL_CIT_PRESETS:
-        return BUILTIN_JOURNAL_CIT_PRESETS[q]
+        return dict(BUILTIN_JOURNAL_CIT_PRESETS[q])
+    alias_id = BUILTIN_JOURNAL_ALIASES.get(q)
+    if alias_id and alias_id in BUILTIN_JOURNAL_CIT_PRESETS:
+        return dict(BUILTIN_JOURNAL_CIT_PRESETS[alias_id])
     raise KeyError(f"Journal preset '{query}' not found.")
 
 
@@ -165,7 +259,7 @@ def _normalize_doi(doi: str) -> str:
     s = (doi or "").strip()
     if not s:
         return ""
-    s = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", s, flags=re.IGNORECASE).strip()
+    s = re.sub(r"^(?:(?:https?://)?(?:dx\.)?doi\.org/|doi:\s*)", "", s, flags=re.IGNORECASE).strip()
     return s.rstrip(".,;)")
 
 
@@ -173,8 +267,71 @@ def _normalize_arxiv_id(arxiv_id: str) -> str:
     s = (arxiv_id or "").strip()
     if not s:
         return ""
+    s = re.sub(r"^(?:https?://)?arxiv\.org/(?:abs|pdf)/", "", s, flags=re.IGNORECASE).strip()
+    s = re.sub(r"^(?:(?:https?://)?(?:dx\.)?doi\.org/)?10\.48550/arXiv\.", "", s, flags=re.IGNORECASE).strip()
     s = re.sub(r"^arXiv[:\s]*", "", s, flags=re.IGNORECASE).strip()
+    s = re.sub(r"\.pdf$", "", s, flags=re.IGNORECASE).strip()
     return s.rstrip(".,;)")
+
+
+def _search_arxiv_id(text: str) -> str:
+    m = ARXIV_RE.search(text or "")
+    if not m:
+        return ""
+    return _normalize_arxiv_id(m.group(1) or m.group(2) or "")
+
+
+def _extract_arxiv_from_doi(doi: str) -> str:
+    norm = _normalize_doi(doi)
+    m = _ARXIV_DOI_RE.match(norm)
+    return _normalize_arxiv_id(m.group(1)) if m else ""
+
+
+def _strip_markup(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = _HTML_TAG_RE.sub("", text)
+    cleaned = html.unescape(cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _is_wrapped_in_braces(s: str) -> bool:
+    t = (s or "").strip()
+    if len(t) < 2 or not (t.startswith("{") and t.endswith("}")):
+        return False
+    depth = 0
+    for idx, ch in enumerate(t):
+        if ch == "{" and (idx == 0 or t[idx - 1] != "\\"):
+            depth += 1
+        elif ch == "}" and (idx == 0 or t[idx - 1] != "\\"):
+            depth -= 1
+            if depth == 0 and idx < len(t) - 1:
+                return False
+    return depth == 0
+
+
+_SINGLE_LATEX_CMD_RE = re.compile(r"^\\(?:[\"'`^~=.][A-Za-z{} \\]*|[A-Za-z]+(?:\{[A-Za-z\\]*\}|\s+[A-Za-z])?)$")
+
+
+def _is_protected_author(name: str) -> bool:
+    t = (name or "").strip()
+    if not _is_wrapped_in_braces(t):
+        return False
+    inner = t[1:-1].strip()
+    if not inner or _SINGLE_LATEX_CMD_RE.fullmatch(inner):
+        return False
+    return True
+
+
+def _unwrap_protected_author(name: str) -> str:
+    t = (name or "").strip()
+    while _is_wrapped_in_braces(t):
+        t = t[1:-1].strip()
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _display_author(name: str) -> str:
+    return _unwrap_protected_author(name) if _is_protected_author(name) else (name or "").strip()
 
 
 def _fold_accents(s: str) -> str:
@@ -207,12 +364,15 @@ def _parse_author_name(name: str) -> tuple[str, str]:
     """Parse an author name into (surname, given).
 
     Supports:
+    - Protected/corporate authors ('{NASA}', '{National Aeronautics and Space Administration}') -> (full_name, '')
     - CJK names ('张三', '欧阳修') -> (full_name, '')
     - BibTeX/APA 'Last, First Middle' ('Kalman, Rudolf Emil') -> ('Kalman', 'Rudolf Emil')
     - GB/T 7714 ALL-CAPS surname-first ('KALMAN R E', 'SMITH J', 'VAN DER BERG A B')
     - Standard 'First Middle Last' ('Rudolf Emil Kalman', 'R.E. Kalman', 'John Smith')
     - Empty/whitespace strings -> ('', '')
     """
+    if _is_protected_author(name):
+        return (_unwrap_protected_author(name), "")
     s = re.sub(r"\s+", " ", (name or "").replace("{", "").replace("}", "")).strip()
     if not s:
         return ("", "")
@@ -299,10 +459,97 @@ def _extract_initials(given: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def _clean_bib_val(val: str) -> str:
-    s = val.strip()
-    if (s.startswith("{") and s.endswith("}")) or (s.startswith('"') and s.endswith('"')):
-        s = s[1:-1]
+_LATEX_COMBINING_PUNCT: dict[str, str] = {
+    '"': "\u0308",
+    "'": "\u0301",
+    "`": "\u0300",
+    "^": "\u0302",
+    "~": "\u0303",
+    "=": "\u0304",
+    ".": "\u0307",
+}
+_LATEX_COMBINING_LETTER: dict[str, str] = {
+    "c": "\u0327",
+    "v": "\u030c",
+    "u": "\u0306",
+    "H": "\u030b",
+    "r": "\u030a",
+    "k": "\u0328",
+    "d": "\u0323",
+    "b": "\u0331",
+}
+_LATEX_SPECIAL_LETTERS: dict[str, str] = {
+    "o": "ø",
+    "O": "Ø",
+    "l": "ł",
+    "L": "Ł",
+    "ae": "æ",
+    "AE": "Æ",
+    "oe": "œ",
+    "OE": "Œ",
+    "aa": "å",
+    "AA": "Å",
+    "ss": "ß",
+    "i": "i",
+    "j": "j",
+}
+_LATEX_ACCENT_PUNCT_RE = re.compile(
+    r"\{\\([\"'`^~=.])\s*(?:\{\\([ij])\}|\\([ij])|\{([A-Za-z])\}|([A-Za-z]))\}"
+    r"|(?<!\\)\\([\"'`^~=.])\s*(?:\{\\([ij])\}|\\([ij])|\{([A-Za-z])\}|([A-Za-z]))"
+)
+_LATEX_ACCENT_LETTER_RE = re.compile(
+    r"\{\\([cvuHrkdb])(?:\s*\{(?:\\([ij])|([A-Za-z]))\}|\s+(?:\\([ij])|([A-Za-z])))\}"
+    r"|(?<!\\)\\([cvuHrkdb])(?:\s*\{(?:\\([ij])|([A-Za-z]))\}|\s+(?:\\([ij])|([A-Za-z]))\b)"
+)
+_LATEX_SPECIAL_LETTER_RE = re.compile(
+    r"\{\\(ae|AE|oe|OE|aa|AA|ss|[oOlL])(?:\{\})?\}"
+    r"|(?<!\\)\\(ae|AE|oe|OE|aa|AA|ss|[oOlL])(?:\{\}|(?![A-Za-z]))"
+)
+
+
+def _decode_latex(text: str) -> str:
+    """Decode common LaTeX accents, special letters, and symbol escapes to Unicode."""
+    if not text:
+        return ""
+    s = text
+
+    def _repl_punct(m: re.Match[str]) -> str:
+        cmd = m.group(1) or m.group(6)
+        base = m.group(2) or m.group(3) or m.group(4) or m.group(5) or m.group(7) or m.group(8) or m.group(9) or m.group(10)
+        return unicodedata.normalize("NFC", base + _LATEX_COMBINING_PUNCT[cmd])
+
+    def _repl_letter(m: re.Match[str]) -> str:
+        cmd = m.group(1) or m.group(6)
+        base = m.group(2) or m.group(3) or m.group(4) or m.group(5) or m.group(7) or m.group(8) or m.group(9) or m.group(10)
+        return unicodedata.normalize("NFC", base + _LATEX_COMBINING_LETTER[cmd])
+
+    def _repl_special(m: re.Match[str]) -> str:
+        key = m.group(1) or m.group(2)
+        return _LATEX_SPECIAL_LETTERS[key]
+
+    s = _LATEX_ACCENT_PUNCT_RE.sub(_repl_punct, s)
+    s = _LATEX_ACCENT_LETTER_RE.sub(_repl_letter, s)
+    s = _LATEX_SPECIAL_LETTER_RE.sub(_repl_special, s)
+    s = re.sub(r"(?<!\\)\\([&%_#$])", r"\1", s)
+    s = re.sub(r"(?<!\\)~", " ", s)
+    return s
+
+
+def _strip_outer_bib_delimiters(val: str) -> str:
+    s = (val or "").strip()
+    if len(s) >= 2 and s[0] == "{" and s[-1] == "}":
+        if _is_wrapped_in_braces(s):
+            return s[1:-1]
+        return s
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1]
+    return s
+
+
+def _clean_bib_val(val: str, decode_latex: bool = True) -> str:
+    s = _strip_outer_bib_delimiters(val)
+    if decode_latex:
+        s = _decode_latex(s)
     while True:
         nxt = re.sub(r"\{([^{}]*)\}", r"\1", s)
         if nxt == s:
@@ -313,101 +560,240 @@ def _clean_bib_val(val: str) -> str:
 
 
 def _split_authors_bib(raw: str) -> list[str]:
-    if not raw.strip():
+    s = (raw or "").strip()
+    if not s:
         return []
-    parts = re.split(r"\s+and\s+", raw.strip(), flags=re.IGNORECASE)
-    return [p.strip() for p in parts if p.strip()]
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    i = 0
+    n = len(s)
+    and_re = re.compile(r"\s+and\s+", re.IGNORECASE)
+    while i < n:
+        ch = s[i]
+        if ch == "{" and (i == 0 or s[i - 1] != "\\"):
+            depth += 1
+            i += 1
+        elif ch == "}" and (i == 0 or s[i - 1] != "\\"):
+            depth = max(0, depth - 1)
+            i += 1
+        elif depth == 0:
+            am = and_re.match(s, i)
+            if am:
+                parts.append(s[start:i].strip())
+                i = am.end()
+                start = i
+                continue
+            i += 1
+        else:
+            i += 1
+    parts.append(s[start:].strip())
+
+    result: list[str] = []
+    for p in parts:
+        if not p:
+            continue
+        if _is_protected_author(p):
+            cleaned_inner = _clean_bib_val(p[1:-1], decode_latex=True)
+            if cleaned_inner:
+                result.append(f"{{{cleaned_inner}}}")
+        else:
+            cleaned = _clean_bib_val(p, decode_latex=True)
+            if cleaned:
+                result.append(cleaned)
+    return result
+
+
+def _is_escaped_char(text: str, idx: int) -> bool:
+    bs = 0
+    j = idx - 1
+    while j >= 0 and text[j] == "\\":
+        bs += 1
+        j -= 1
+    return (bs % 2) == 1
 
 
 def parse_bibtex(text: str) -> list[Reference]:
     refs: list[Reference] = []
-    entry_re = re.compile(r"@(\w+)\s*\{\s*([^,\s]+)\s*,", re.IGNORECASE)
+    header_re = re.compile(r"@(\w+)\s*([{(])")
+    key_at_re = re.compile(r"([A-Za-z_][A-Za-z0-9_:-]*)\s*=\s*")
     pos = 0
+    n = len(text)
     idx = 0
-    while True:
-        m = entry_re.search(text, pos)
-        if not m:
-            break
-        entry_type = m.group(1).lower()
-        citekey = m.group(2).strip()
-        if entry_type in ("comment", "preamble", "string"):
-            pos = m.end()
+
+    while pos < n:
+        ch = text[pos]
+        # Skip % line comments outside entries (not \%)
+        if ch == "%" and not _is_escaped_char(text, pos):
+            nl = text.find("\n", pos)
+            pos = n if nl == -1 else nl + 1
+            continue
+        if ch != "@":
+            pos += 1
             continue
 
-        # Balance braces to find end of entry
+        hm = header_re.match(text, pos)
+        if not hm:
+            pos += 1
+            continue
+
+        entry_type = hm.group(1).lower()
+        open_delim = hm.group(2)
+        close_delim = "}" if open_delim == "{" else ")"
+
+        # Balance delimiters from opening brace/paren for BOTH skipped directives and entries
         depth = 1
-        i = m.end()
-        while i < len(text) and depth > 0:
-            if text[i] == "{":
+        i = hm.end()
+        while i < n and depth > 0:
+            c = text[i]
+            if c == open_delim and not _is_escaped_char(text, i):
                 depth += 1
-            elif text[i] == "}":
+            elif c == close_delim and not _is_escaped_char(text, i):
                 depth -= 1
             i += 1
-        body = text[m.end() : i - 1]
-        pos = i
+        entry_end = i
+        inner = text[hm.end() : entry_end - (1 if depth == 0 else 0)]
+        entry_raw = text[pos:entry_end].strip()
+        pos = entry_end
+
+        if entry_type in ("comment", "preamble", "string"):
+            continue
+
+        comma_idx = inner.find(",")
+        if comma_idx == -1:
+            continue
+        citekey = inner[:comma_idx].strip()
+        if not citekey or any(c.isspace() for c in citekey):
+            continue
+        body = inner[comma_idx + 1 :]
 
         # Parse key = value pairs (support hyphenated keys like short-title, pub-year)
+        raw_fields: dict[str, str] = {}
         fields: dict[str, str] = {}
         f_pos = 0
-        key_re = re.compile(r"(?<![A-Za-z0-9_:-])([A-Za-z_][A-Za-z0-9_:-]*)\s*=\s*")
-        while True:
-            km = key_re.search(body, f_pos)
-            if not km:
+        n_body = len(body)
+        while f_pos < n_body:
+            # Skip whitespace, commas, and % line comments between fields
+            while f_pos < n_body:
+                c = body[f_pos]
+                if c in " \t\r\n,":
+                    f_pos += 1
+                elif c == "%" and not _is_escaped_char(body, f_pos):
+                    nl = body.find("\n", f_pos)
+                    f_pos = n_body if nl == -1 else nl + 1
+                else:
+                    break
+            if f_pos >= n_body:
                 break
+
+            km = key_at_re.match(body, f_pos)
+            if not km:
+                nl = body.find("\n", f_pos)
+                comma = body.find(",", f_pos)
+                next_stops = [p for p in (nl, comma) if p != -1]
+                f_pos = (min(next_stops) + 1) if next_stops else n_body
+                continue
+
             k = km.group(1).lower()
             v_start = km.end()
-            if v_start >= len(body):
+            if v_start >= n_body:
                 break
-            ch = body[v_start]
-            if ch == "{":
+            v_ch = body[v_start]
+            if v_ch == "{":
                 d = 1
                 j = v_start + 1
-                while j < len(body) and d > 0:
-                    if body[j] == "{":
+                while j < n_body and d > 0:
+                    if body[j] == "{" and not _is_escaped_char(body, j):
                         d += 1
-                    elif body[j] == "}":
+                    elif body[j] == "}" and not _is_escaped_char(body, j):
                         d -= 1
                     j += 1
                 val = body[v_start:j]
                 f_pos = j
-            elif ch == '"':
+            elif v_ch == '"':
                 j = v_start + 1
-                while j < len(body) and not (body[j] == '"' and body[j - 1] != "\\"):
+                while j < n_body and not (body[j] == '"' and not _is_escaped_char(body, j)):
                     j += 1
                 val = body[v_start : j + 1]
                 f_pos = j + 1
             else:
                 j = v_start
-                while j < len(body) and body[j] not in ",\n\r":
+                while j < n_body and body[j] not in ",\n\r":
                     j += 1
                 val = body[v_start:j]
                 f_pos = j
-            fields[k] = _clean_bib_val(val)
+
+            raw_fields[k] = val
+            if k in ("url", "doi", "eprint"):
+                cleaned_raw = _strip_outer_bib_delimiters(val).strip()
+                while _is_wrapped_in_braces(cleaned_raw):
+                    cleaned_raw = cleaned_raw[1:-1].strip()
+                fields[k] = cleaned_raw
+            else:
+                fields[k] = _clean_bib_val(val, decode_latex=True)
 
         idx += 1
         doi_clean = _normalize_doi(fields.get("doi", ""))
+        url_val = fields.get("url", "")
+
+        # Handle howpublished (support \url{...} or plain text for @misc)
+        howpub_raw = _strip_outer_bib_delimiters(raw_fields.get("howpublished", "")).strip()
+        howpub_text = ""
+        if howpub_raw:
+            url_cmd_m = re.fullmatch(r"\\url\{([^{}]+)\}", howpub_raw)
+            if url_cmd_m:
+                if not url_val:
+                    url_val = url_cmd_m.group(1).strip()
+            elif re.fullmatch(r"https?://\S+", howpub_raw, re.IGNORECASE):
+                if not url_val:
+                    url_val = howpub_raw
+            else:
+                # Extract embedded \url{...} if present
+                emb_url = re.search(r"\\url\{([^{}]+)\}", howpub_raw)
+                if emb_url and not url_val:
+                    url_val = emb_url.group(1).strip()
+                howpub_text = _clean_bib_val(re.sub(r"\\url\{([^{}]+)\}", r"\1", howpub_raw), decode_latex=True)
+
         arxiv = _normalize_arxiv_id(fields.get("eprint", ""))
         if not arxiv:
-            am = ARXIV_RE.search(fields.get("journal", "") + " " + fields.get("url", ""))
-            arxiv = _normalize_arxiv_id(am.group(1)) if am else ""
+            arxiv = _search_arxiv_id(
+                " ".join([fields.get("journal", ""), url_val, howpub_raw, howpub_text])
+            )
+        if not arxiv and doi_clean:
+            arxiv = _extract_arxiv_from_doi(doi_clean)
+
+        # Preserve corporate {...} authors before stripping braces; fallback to editor for edited books/proceedings
+        raw_people = _strip_outer_bib_delimiters(raw_fields.get("author", ""))
+        if not raw_people.strip():
+            raw_people = _strip_outer_bib_delimiters(raw_fields.get("editor", ""))
+        authors = _split_authors_bib(raw_people)
+
+        venue = (
+            fields.get("journal")
+            or fields.get("booktitle")
+            or fields.get("school")
+            or fields.get("institution")
+            or howpub_text
+            or ""
+        )
 
         refs.append(
             Reference(
                 index=idx,
                 citekey=citekey,
-                raw_text=text[m.start() : i].strip(),
+                raw_text=entry_raw,
                 entry_type=entry_type,
                 title=fields.get("title", ""),
-                authors=_split_authors_bib(fields.get("author", "")),
-                venue=fields.get("journal") or fields.get("booktitle") or fields.get("school") or "",
+                authors=authors,
+                venue=venue,
                 year=fields.get("year", ""),
                 volume=fields.get("volume", ""),
                 issue=fields.get("number") or fields.get("issue") or "",
-                pages=fields.get("pages", "").replace("--", "-"),
+                pages=re.sub(r"(?:--|[–—])", "-", fields.get("pages", "")),
                 publisher=fields.get("publisher", ""),
                 doi=doi_clean,
                 arxiv_id=arxiv,
-                url=fields.get("url", ""),
+                url=url_val,
             )
         )
     return refs
@@ -416,13 +802,12 @@ def parse_bibtex(text: str) -> list[Reference]:
 def _extract_year(cleaned: str) -> str:
     """Extract publication year while ignoring arXiv IDs, access dates, page ranges, and DOIs."""
     src = cleaned
-    src = re.sub(r"arXiv[:\s]*\d{4}\.\d{4,5}(?:v\d+)?", " ", src, flags=re.IGNORECASE)
-    src = re.sub(r"arxiv\.org/(?:abs|pdf)/\d{4}\.\d{4,5}(?:v\d+)?", " ", src, flags=re.IGNORECASE)
+    src = ARXIV_RE.sub(" ", src)
     src = DOI_RE.sub(" ", src)
     src = re.sub(r"\[\s*\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\s*\]", " ", src)
-    src = re.sub(r"\bpp?\.?\s*\d+\s*[-–—]\s*\d+\b", " ", src, flags=re.IGNORECASE)
-    src = re.sub(r"[:：]\s*\d+\s*[-–—]\s*\d+\b", " ", src)
-    src = re.sub(r"\b\d{4}\s*[-–—]\s*\d{4}\b", " ", src)
+    src = re.sub(r"\bpp?\.?\s*\d+\s*(?:--|[-–—])\s*\d+\b", " ", src, flags=re.IGNORECASE)
+    src = re.sub(r"[:：]\s*\d+\s*(?:--|[-–—])\s*\d+\b", " ", src)
+    src = re.sub(r"\b\d{4}\s*(?:--|[-–—])\s*\d{4}\b", " ", src)
     years = YEAR_RE.findall(src)
     return years[-1] if years else ""
 
@@ -537,13 +922,21 @@ def _extract_venue_from_rest(rest: str) -> str:
 
 def parse_plain_reference_line(line: str, index: int) -> Reference:
     raw = line.strip()
-    # Strip leading [1], 1., (1), -
-    cleaned = re.sub(r"^(?:\[\d+\]|\(\d+\)|\d+[.、\)]|[-*•])\s*", "", raw).strip()
+    # Strip optional Markdown list bullet, then leading [1], (1), 【1】, （1）, 1., 1、, 1)
+    cleaned = re.sub(r"^[-*•]\s+", "", raw).strip()
+    cleaned = re.sub(r"^(?:\[\d+\]|\(\d+\)|【\d+】|（\d+）|\d+[.、\)])\s*", "", cleaned).strip()
 
     doi_m = DOI_RE.search(cleaned)
     doi = _normalize_doi(doi_m.group(1)) if doi_m else ""
-    arxiv_m = ARXIV_RE.search(cleaned)
-    arxiv = _normalize_arxiv_id(arxiv_m.group(1)) if arxiv_m else ""
+    arxiv = _search_arxiv_id(cleaned)
+    if not arxiv and doi:
+        arxiv = _extract_arxiv_from_doi(doi)
+    url = ""
+    for um in URL_RE.finditer(cleaned):
+        cand_url = um.group(1).rstrip(".,;)")
+        if not re.match(r"^https?://(?:dx\.)?doi\.org/", cand_url, re.IGNORECASE):
+            url = cand_url
+            break
     year = _extract_year(cleaned)
 
     entry_type = "article"
@@ -624,7 +1017,8 @@ def parse_plain_reference_line(line: str, index: int) -> Reference:
 
     # Extract volume(issue): pages (avoiding misinterpreting '2024(3): 120-132' as volume=2024)
     vol, iss, pages = "", "", ""
-    vip = re.search(r"(\d+)\s*\(([^)]+)\)\s*[:：]\s*([0-9A-Za-z]+[-–—][0-9A-Za-z]+|\d+)", cleaned)
+    page_pat = r"([0-9A-Za-z]+(?:--|[-–—])[0-9A-Za-z]+|\d+)"
+    vip = re.search(rf"(\d+)\s*\(([^)]+)\)\s*[:：]\s*{page_pat}", cleaned)
     if vip:
         cand_vol = vip.group(1)
         before_vip = cleaned[: vip.start()]
@@ -633,17 +1027,14 @@ def parse_plain_reference_line(line: str, index: int) -> Reference:
         else:
             vol = cand_vol
             iss = vip.group(2)
-        pages = vip.group(3).replace("–", "-").replace("—", "-")
+        pages = re.sub(r"(?:--|[–—])", "-", vip.group(3))
     else:
         # APA/Harvard: '39(2), 100-115' or Elsevier: '10 (2) (2024) 100-115'
-        els_m = re.search(
-            r"\b(\d+)\s*\(([^)]+)\)\s*\((?:19|20)\d{2}\)\s*([0-9A-Za-z]+[-–—][0-9A-Za-z]+|\d+)",
-            cleaned,
-        )
-        apa_vip = re.search(r"\b(\d+)\s*\(([^)]+)\)\s*[,，]\s*([0-9A-Za-z]+[-–—][0-9A-Za-z]+|\d+)", cleaned)
-        apa_ip = re.search(r"[,，]\s*\(([^)]+)\)\s*[,，]\s*([0-9A-Za-z]+[-–—][0-9A-Za-z]+|\d+)", cleaned)
+        els_m = re.search(rf"\b(\d+)\s*\(([^)]+)\)\s*\((?:19|20)\d{{2}}\)\s*{page_pat}", cleaned)
+        apa_vip = re.search(rf"\b(\d+)\s*\(([^)]+)\)\s*[,，]\s*{page_pat}", cleaned)
+        apa_ip = re.search(rf"[,，]\s*\(([^)]+)\)\s*[,，]\s*{page_pat}", cleaned)
         if els_m:
-            vol, iss, pages = els_m.group(1), els_m.group(2), els_m.group(3).replace("–", "-").replace("—", "-")
+            vol, iss, pages = els_m.group(1), els_m.group(2), re.sub(r"(?:--|[–—])", "-", els_m.group(3))
         elif apa_vip:
             cand_vol = apa_vip.group(1)
             before_vip = cleaned[: apa_vip.start()]
@@ -652,25 +1043,25 @@ def parse_plain_reference_line(line: str, index: int) -> Reference:
             else:
                 vol = cand_vol
                 iss = apa_vip.group(2)
-            pages = apa_vip.group(3).replace("–", "-").replace("—", "-")
+            pages = re.sub(r"(?:--|[–—])", "-", apa_vip.group(3))
         elif apa_ip:
             iss = apa_ip.group(1)
-            pages = apa_ip.group(2).replace("–", "-").replace("—", "-")
+            pages = re.sub(r"(?:--|[–—])", "-", apa_ip.group(2))
         else:
             vm = re.search(r"vol\.\s*(\d+)", cleaned, re.IGNORECASE)
             nm = re.search(r"no\.\s*(\d+)", cleaned, re.IGNORECASE)
-            pm = re.search(r"pp?\.\s*([0-9A-Za-z]+[-–—][0-9A-Za-z]+|\d+)", cleaned, re.IGNORECASE)
+            pm = re.search(rf"pp?\.\s*{page_pat}", cleaned, re.IGNORECASE)
             if vm:
                 vol = vm.group(1)
             if nm:
                 iss = nm.group(1)
             if pm:
-                pages = pm.group(1).replace("–", "-").replace("—", "-")
+                pages = re.sub(r"(?:--|[–—])", "-", pm.group(1))
             else:
                 # GB/T conference/year pages: '2023: 100-105'
-                yp_m = re.search(r"(?:19|20)\d{2}\s*[:：]\s*(\d+[-–—]\d+|\d+)", cleaned)
+                yp_m = re.search(r"(?:19|20)\d{2}\s*[:：]\s*(\d+(?:--|[-–—])\d+|\d+)", cleaned)
                 if yp_m:
-                    pages = yp_m.group(1).replace("–", "-").replace("—", "-")
+                    pages = re.sub(r"(?:--|[–—])", "-", yp_m.group(1))
 
     return Reference(
         index=index,
@@ -685,17 +1076,40 @@ def parse_plain_reference_line(line: str, index: int) -> Reference:
         pages=pages,
         doi=doi,
         arxiv_id=arxiv,
+        url=url,
     )
+
+
+def _slice_reference_section(lines: list[str], stop_on_md_heading: bool = False) -> tuple[bool, list[str]]:
+    """Locate the References / 参考文献 section and slice up to trailing sections."""
+    heading_indices = [i for i, ln in enumerate(lines) if _REF_HEADING_RE.match(ln)]
+    if not heading_indices:
+        return (False, lines)
+
+    # Prefer the last matching heading that has non-empty content (skips bare TOC lines)
+    chosen_slice: list[str] = []
+    for h_idx in reversed(heading_indices):
+        is_md = lines[h_idx].startswith("#")
+        section: list[str] = []
+        for ln in lines[h_idx + 1 :]:
+            if _REF_STOP_HEADING_RE.match(ln):
+                break
+            if (stop_on_md_heading or is_md) and re.match(r"^#+\s+", ln):
+                break
+            section.append(ln)
+        if section:
+            chosen_slice = section
+            break
+    return (True, chosen_slice)
 
 
 def parse_plain_text(text: str) -> list[Reference]:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    # Skip heading lines like "# References" or "参考文献"
-    filtered = [
-        ln
-        for ln in lines
-        if not re.match(r"^(?:#+\s*)?(?:references|bibliography|参考文献)\s*$", ln, re.IGNORECASE)
-    ]
+    found_heading, section_lines = _slice_reference_section(lines, stop_on_md_heading=True)
+    if found_heading:
+        filtered = section_lines
+    else:
+        filtered = [ln for ln in lines if not _REF_HEADING_RE.match(ln)]
     return [parse_plain_reference_line(ln, idx) for idx, ln in enumerate(filtered, 1)]
 
 
@@ -708,14 +1122,10 @@ def parse_docx_references(path: Path) -> list[Reference]:
         if txt:
             paras.append(txt)
 
-    # Locate References / 参考文献 heading if present; otherwise treat all numbered lines as refs
-    start_idx = 0
-    for i, txt in enumerate(paras):
-        if re.match(r"^(?:references|bibliography|参考文献)$", txt.strip(), re.IGNORECASE):
-            start_idx = i + 1
-            break
-    ref_paras = paras[start_idx:]
-    return parse_plain_text("\n".join(ref_paras))
+    found_heading, ref_paras = _slice_reference_section(paras, stop_on_md_heading=False)
+    if not found_heading:
+        ref_paras = [txt for txt in paras if _NUMBERED_REF_RE.match(txt)]
+    return [parse_plain_reference_line(ln, idx) for idx, ln in enumerate(ref_paras, 1)]
 
 
 def _ref_from_dict(item: dict[str, Any], idx: int) -> Reference:
@@ -870,28 +1280,41 @@ def title_similarity(a: str, b: str) -> float:
 
 def _extract_crossref_meta(msg: dict[str, Any]) -> dict[str, Any]:
     title_list = msg.get("title") or []
-    title = title_list[0] if title_list else ""
+    title = _strip_markup(title_list[0]) if title_list else ""
     authors = []
     for a in msg.get("author") or []:
-        given = a.get("given", "").strip()
-        family = a.get("family", "").strip()
+        given = (a.get("given") or "").strip()
+        family = (a.get("family") or "").strip()
+        org_name = (a.get("name") or "").strip()
         if family and given:
             authors.append(f"{given} {family}")
         elif family:
             authors.append(family)
+        elif org_name:
+            authors.append(f"{{{org_name}}}")
     venue_list = msg.get("container-title") or []
-    venue = venue_list[0] if venue_list else ""
+    venue = _strip_markup(venue_list[0]) if venue_list else ""
     year = ""
-    for date_key in ("published-print", "published-online", "issued", "created"):
+    years_seen: list[str] = []
+    for date_key in ("published-print", "published-online", "issued"):
         parts = (msg.get(date_key) or {}).get("date-parts") or []
-        if parts and parts[0]:
+        if parts and parts[0] and parts[0][0]:
+            y_str = str(parts[0][0])
+            if not year:
+                year = y_str
+            if y_str not in years_seen:
+                years_seen.append(y_str)
+    if not year:
+        parts = (msg.get("created") or {}).get("date-parts") or []
+        if parts and parts[0] and parts[0][0]:
             year = str(parts[0][0])
-            break
+            years_seen.append(year)
     return {
         "title": title,
         "authors": authors,
         "venue": venue,
         "year": year,
+        "years": years_seen,
         "volume": str(msg.get("volume", "")),
         "issue": str(msg.get("issue", "")),
         "pages": str(msg.get("page", "")),
@@ -942,7 +1365,7 @@ def _lookup_arxiv(arxiv_id: str) -> dict[str, Any] | None:
             "volume": "",
             "issue": "",
             "pages": "",
-            "doi": f"10.48550/arXiv.{norm.split('v')[0]}",
+            "doi": f"10.48550/arXiv.{re.sub(r'v\d+$', '', norm, flags=re.IGNORECASE)}",
             "publisher": "arXiv",
             "_source": "arxiv",
         }
@@ -964,7 +1387,7 @@ def _lookup_openalex_title(title: str) -> dict[str, Any] | None:
     best = None
     best_sim = -1.0
     for w in data["results"]:
-        cand_title = w.get("display_name") or w.get("title") or ""
+        cand_title = _strip_markup(w.get("display_name") or w.get("title") or "")
         sim = title_similarity(title, cand_title)
         if sim > best_sim:
             best_sim = sim
@@ -979,13 +1402,17 @@ def _lookup_openalex_title(title: str) -> dict[str, Any] | None:
     loc = best.get("primary_location") or {}
     src = loc.get("source") or {}
     biblio = best.get("biblio") or {}
-    fp, lp = biblio.get("first_page") or "", biblio.get("last_page") or ""
-    pages = f"{fp}-{lp}" if fp and lp else (fp or "")
+    fp = str(biblio.get("first_page") or "").strip()
+    lp = str(biblio.get("last_page") or "").strip()
+    if fp and lp and fp != lp:
+        pages = f"{fp}-{lp}"
+    else:
+        pages = fp or lp
     doi = _normalize_doi(best.get("doi") or "")
     return {
-        "title": best.get("display_name") or "",
+        "title": _strip_markup(best.get("display_name") or best.get("title") or ""),
         "authors": authors,
-        "venue": src.get("display_name") or "",
+        "venue": _strip_markup(src.get("display_name") or ""),
         "year": str(best.get("publication_year") or ""),
         "volume": str(biblio.get("volume") or ""),
         "issue": str(biblio.get("issue") or ""),
@@ -1027,7 +1454,8 @@ def verify_reference(ref: Reference, enrich: bool = True) -> Reference:
     ref.source_api = ""
 
     norm_doi = _normalize_doi(ref.doi)
-    norm_arxiv = _normalize_arxiv_id(ref.arxiv_id)
+    doi_arxiv = _extract_arxiv_from_doi(norm_doi)
+    norm_arxiv = _normalize_arxiv_id(ref.arxiv_id) or doi_arxiv
     doi_hit = False
     doi_not_found = False
     doi_net_err = False
@@ -1038,7 +1466,7 @@ def verify_reference(ref: Reference, enrich: bool = True) -> Reference:
     net_errors: list[str] = []
     token = _HTTP_ERRORS.set(net_errors)
     try:
-        if norm_doi:
+        if norm_doi and not doi_arxiv:
             err_before = len(net_errors)
             try:
                 meta = _lookup_crossref_doi(norm_doi)
@@ -1063,6 +1491,11 @@ def verify_reference(ref: Reference, enrich: bool = True) -> Reference:
             if meta:
                 exact_id = True
                 arxiv_hit = True
+                if doi_arxiv and (
+                    re.sub(r"v\d+$", "", doi_arxiv, flags=re.IGNORECASE).lower()
+                    == re.sub(r"v\d+$", "", norm_arxiv, flags=re.IGNORECASE).lower()
+                ):
+                    doi_hit = True
             else:
                 arxiv_net_err = len(net_errors) > err_before
                 if not arxiv_net_err:
@@ -1131,7 +1564,10 @@ def verify_reference(ref: Reference, enrich: bool = True) -> Reference:
 
     if ref.title and sim < 0.85:
         diffs.append(f"Title mismatch (sim={sim:.2f}): input='{ref.title}' vs official='{meta['title']}'")
-    if ref.year and meta.get("year") and ref.year != meta["year"]:
+    valid_years = {str(y) for y in (meta.get("years") or []) if y}
+    if meta.get("year"):
+        valid_years.add(str(meta["year"]))
+    if ref.year and valid_years and str(ref.year) not in valid_years:
         diffs.append(f"Year mismatch: input={ref.year} vs official={meta['year']}")
     if ref.authors and meta.get("authors"):
         in_authors = [(a, _norm_surname(a)) for a in ref.authors if _norm_surname(a)]
@@ -1139,7 +1575,9 @@ def verify_reference(ref: Reference, enrich: bool = True) -> Reference:
         if in_authors and off_surnames:
             first_raw, first_in = in_authors[0]
             if first_in not in off_surnames:
-                diffs.append(f"First author mismatch: input='{first_raw}' vs official='{meta['authors'][0]}'")
+                diffs.append(
+                    f"First author mismatch: input='{_display_author(first_raw)}' vs official='{_display_author(meta['authors'][0])}'"
+                )
 
     if diffs:
         ref.status = "MISMATCH"
@@ -1165,6 +1603,8 @@ def verify_reference(ref: Reference, enrich: bool = True) -> Reference:
             ref.pages = meta["pages"]
         if not ref.doi and meta.get("doi"):
             ref.doi = _normalize_doi(meta["doi"])
+        if not ref.arxiv_id and doi_arxiv:
+            ref.arxiv_id = doi_arxiv
 
     return ref
 
@@ -1190,8 +1630,14 @@ def lint_references(refs: list[Reference], doi_required: bool = False) -> None:
             r.lint_warnings.append("Missing journal/conference venue")
         if doi_required and not r.doi:
             r.lint_warnings.append("Missing DOI (required by target journal)")
-        if r.raw_text and not CJK_RE.search(r.raw_text) and re.search(r"[，。；：（）]", r.raw_text):
-            r.lint_warnings.append("Full-width Chinese punctuation detected inside English reference")
+        punct_source = r.raw_text or " ".join([r.title, r.venue, " ".join(r.authors)])
+        if punct_source and re.search(r"[，。；：（）]", punct_source):
+            if CJK_RE.search(punct_source):
+                r.lint_warnings.append(
+                    "Full-width Chinese punctuation detected (GB/T 7714-2015 requires half-width punctuation)"
+                )
+            else:
+                r.lint_warnings.append("Full-width Chinese punctuation detected inside English reference")
 
         norm_doi = _normalize_doi(r.doi)
         if norm_doi:
@@ -1201,7 +1647,8 @@ def lint_references(refs: list[Reference], doi_required: bool = False) -> None:
             else:
                 seen_dois[d_key] = r.index
         nt = _norm_title(r.title)
-        if nt and len(nt) > 12:
+        min_title_len = 4 if CJK_RE.search(nt) else 13
+        if nt and len(nt) >= min_title_len:
             if nt in seen_titles:
                 r.lint_warnings.append(f"Duplicate title with entry [{seen_titles[nt]}]")
             else:
@@ -1221,6 +1668,8 @@ def _format_author_initials(name: str, surname_first: bool = False) -> str:
     s = (name or "").strip()
     if not s:
         return ""
+    if _is_protected_author(s):
+        return _unwrap_protected_author(s)
     if CJK_RE.search(s):
         return s
     surname, given = _parse_author_name(s)
@@ -1239,6 +1688,8 @@ def _format_author_surname_initials(name: str) -> str:
     s = (name or "").strip()
     if not s:
         return ""
+    if _is_protected_author(s):
+        return _unwrap_protected_author(s)
     if CJK_RE.search(s):
         return s
     surname, given = _parse_author_name(s)
@@ -1265,22 +1716,34 @@ def _gbt_type_code(entry_type: str, has_url: bool = False) -> str:
 
 def format_gbt7714(ref: Reference, include_doi: bool = False) -> str:
     is_cn = _is_chinese_ref(ref)
-    if ref.authors:
+    default_author = "佚名" if is_cn else "Anonymous"
+    raw_authors = [a.strip() for a in ref.authors if a and a.strip()]
+    if raw_authors:
         formatted = [
-            a.strip() if CJK_RE.search(a) else _format_author_initials(a, surname_first=True)
-            for a in ref.authors[:3]
-            if a and a.strip()
+            _unwrap_protected_author(a)
+            if _is_protected_author(a)
+            else (a if CJK_RE.search(a) else _format_author_initials(a, surname_first=True))
+            for a in raw_authors[:3]
         ]
-        author_str = ", ".join(formatted) if formatted else "Anonymous"
-        if len(ref.authors) > 3:
+        formatted = [a for a in formatted if a]
+        author_str = ", ".join(formatted) if formatted else default_author
+        if len(raw_authors) > 3:
             author_str += ", 等" if is_cn else ", et al"
     else:
-        author_str = "Anonymous"
+        author_str = default_author
 
     tcode = _gbt_type_code(ref.entry_type, has_url=bool(ref.url or ref.arxiv_id))
     parts: list[str] = []
-    if ref.venue:
-        tail = ref.venue
+
+    pub_source = ref.venue
+    if tcode == "[M]" and ref.publisher:
+        if pub_source and ref.publisher.lower() not in pub_source.lower():
+            pub_source = f"{pub_source}: {ref.publisher}"
+        elif not pub_source:
+            pub_source = ref.publisher
+
+    if pub_source:
+        tail = pub_source
         if ref.year:
             tail += f", {ref.year}"
             if ref.volume:
@@ -1312,6 +1775,14 @@ def format_gbt7714(ref: Reference, include_doi: bool = False) -> str:
             if ref.pages:
                 tail += f": {ref.pages}"
             parts.append(f"{tail}.")
+
+    if tcode == "[EB/OL]":
+        eb_url = (ref.url or "").strip()
+        if not eb_url and ref.arxiv_id:
+            eb_url = f"https://arxiv.org/abs/{_normalize_arxiv_id(ref.arxiv_id)}"
+        if eb_url:
+            parts.append(eb_url)
+
     norm_doi = _normalize_doi(ref.doi)
     if include_doi and norm_doi:
         parts.append(f"DOI: {norm_doi}.")
@@ -1331,21 +1802,30 @@ def format_ieee(ref: Reference, include_doi: bool = False) -> str:
     else:
         author_str = "Anonymous"
 
-    segs = [f'[{ref.index}] {author_str}, "{ref.title},"']
+    tail_items: list[str] = []
     if ref.venue:
-        segs.append(f"{ref.venue},")
+        if ref.entry_type == "inproceedings" and not re.match(r"^in\s+", ref.venue, re.IGNORECASE):
+            tail_items.append(f"in {ref.venue}")
+        else:
+            tail_items.append(ref.venue)
     if ref.volume:
-        segs.append(f"vol. {ref.volume},")
+        tail_items.append(f"vol. {ref.volume}")
     if ref.issue:
-        segs.append(f"no. {ref.issue},")
+        tail_items.append(f"no. {ref.issue}")
     if ref.pages:
-        segs.append(f"pp. {ref.pages},")
+        tail_items.append(f"pp. {ref.pages}")
     if ref.year:
-        segs.append(f"{ref.year}.")
+        tail_items.append(ref.year)
+
+    if tail_items:
+        out = f'[{ref.index}] {author_str}, "{ref.title}," ' + ", ".join(tail_items) + "."
+    else:
+        out = f'[{ref.index}] {author_str}, "{ref.title}."'
+
     norm_doi = _normalize_doi(ref.doi)
     if include_doi and norm_doi:
-        segs.append(f"doi: {norm_doi}.")
-    return " ".join(segs).replace(",.", ".")
+        out += f" doi: {norm_doi}."
+    return out
 
 
 def format_elsevier_num(ref: Reference, include_doi: bool = False) -> str:
@@ -1382,21 +1862,27 @@ def format_elsevier_num(ref: Reference, include_doi: bool = False) -> str:
 def format_aiaa(ref: Reference) -> str:
     authors = [a for a in (_format_author_initials(x, surname_first=False) for x in ref.authors) if a]
     author_str = ", ".join(authors[:-1]) + f", and {authors[-1]}" if len(authors) > 1 else (authors[0] if authors else "Anonymous")
-    segs = [f'[{ref.index}] {author_str}, "{ref.title},"']
+    tail_items: list[str] = []
     if ref.venue:
-        segs.append(f"{ref.venue},")
+        tail_items.append(ref.venue)
     if ref.volume:
-        segs.append(f"Vol. {ref.volume},")
+        tail_items.append(f"Vol. {ref.volume}")
     if ref.issue:
-        segs.append(f"No. {ref.issue},")
+        tail_items.append(f"No. {ref.issue}")
     if ref.year:
-        segs.append(f"{ref.year},")
+        tail_items.append(ref.year)
     if ref.pages:
-        segs.append(f"pp. {ref.pages}.")
+        tail_items.append(f"pp. {ref.pages}")
+
+    if tail_items:
+        out = f'[{ref.index}] {author_str}, "{ref.title}," ' + ", ".join(tail_items) + "."
+    else:
+        out = f'[{ref.index}] {author_str}, "{ref.title}."'
+
     norm_doi = _normalize_doi(ref.doi)
     if norm_doi:
-        segs.append(f"https://doi.org/{norm_doi}")
-    return " ".join(segs)
+        out += f" https://doi.org/{norm_doi}"
+    return out
 
 
 def format_harvard_apa(ref: Reference, include_doi: bool = False, style: str = "harvard") -> str:
@@ -1437,15 +1923,42 @@ def format_harvard_apa(ref: Reference, include_doi: bool = False, style: str = "
     return " ".join(segs)
 
 
+def _escape_bibtex_text(s: str) -> str:
+    return re.sub(r"(?<!\\)([%&_#$])", r"\\\1", s or "")
+
+
+def _format_bibtex_author(author: str) -> str:
+    if _is_protected_author(author):
+        inner = _escape_bibtex_text(_unwrap_protected_author(author))
+        return f"{{{inner}}}"
+    return _escape_bibtex_text(author.strip())
+
+
+def _format_bibtex_pages(pages: str) -> str:
+    s = (pages or "").strip()
+    if not s:
+        return ""
+    return re.sub(r"(?<=[0-9A-Za-z])\s*(?:--|[-–—])\s*(?=[0-9A-Za-z])", "--", s)
+
+
 def format_bibtex_list(refs: list[Reference]) -> str:
     used_keys: set[str] = set()
     blocks: list[str] = []
+    venue_field_map = {
+        "inproceedings": "booktitle",
+        "incollection": "booktitle",
+        "proceedings": "booktitle",
+        "phdthesis": "school",
+        "mastersthesis": "school",
+        "techreport": "institution",
+        "misc": "howpublished",
+    }
     for r in refs:
         key = r.citekey
         if not key:
-            first_author = _norm_surname(r.authors[0]) if r.authors else "ref"
-            first_author = re.sub(r"[^a-z0-9]", "", first_author) or "ref"
-            first_word = re.sub(r"[^a-z0-9]", "", (r.title.split()[0] if r.title else "work").lower())
+            surname, _ = _parse_author_name(r.authors[0]) if r.authors else ("", "")
+            first_author = re.sub(r"[^a-z0-9]", "", _fold_accents(surname).lower()) or "ref"
+            first_word = re.sub(r"[^a-z0-9]", "", _fold_accents(r.title.split()[0] if r.title else "work").lower()) or "work"
             key = f"{first_author}{r.year or 'nd'}{first_word}"
         base_key = key
         suffix = 2
@@ -1456,22 +1969,33 @@ def format_bibtex_list(refs: list[Reference]) -> str:
 
         lines = [f"@{r.entry_type}{{{key},"]
         if r.authors:
-            lines.append(f"  author = {{{' and '.join(r.authors)}}},")
+            formatted_authors = [_format_bibtex_author(a) for a in r.authors if a and a.strip()]
+            if formatted_authors:
+                lines.append(f"  author = {{{' and '.join(formatted_authors)}}},")
         if r.title:
-            lines.append(f"  title = {{{r.title}}},")
+            lines.append(f"  title = {{{_escape_bibtex_text(r.title)}}},")
         if r.venue:
-            v_field = "booktitle" if r.entry_type == "inproceedings" else "journal"
-            lines.append(f"  {v_field} = {{{r.venue}}},")
+            v_field = venue_field_map.get(r.entry_type, "journal")
+            lines.append(f"  {v_field} = {{{_escape_bibtex_text(r.venue)}}},")
+        if r.publisher:
+            lines.append(f"  publisher = {{{_escape_bibtex_text(r.publisher)}}},")
         if r.year:
-            lines.append(f"  year = {{{r.year}}},")
+            lines.append(f"  year = {{{_escape_bibtex_text(r.year)}}},")
         if r.volume:
-            lines.append(f"  volume = {{{r.volume}}},")
+            lines.append(f"  volume = {{{_escape_bibtex_text(r.volume)}}},")
         if r.issue:
-            lines.append(f"  number = {{{r.issue}}},")
+            lines.append(f"  number = {{{_escape_bibtex_text(r.issue)}}},")
         if r.pages:
-            lines.append(f"  pages = {{{r.pages}}},")
+            lines.append(f"  pages = {{{_format_bibtex_pages(r.pages)}}},")
         if r.doi:
             lines.append(f"  doi = {{{_normalize_doi(r.doi)}}},")
+        if r.arxiv_id:
+            norm_arxiv = _normalize_arxiv_id(r.arxiv_id)
+            if norm_arxiv:
+                lines.append(f"  eprint = {{{norm_arxiv}}},")
+                lines.append("  archivePrefix = {arXiv},")
+        if r.url:
+            lines.append(f"  url = {{{r.url.strip()}}},")
         lines.append("}")
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks) + "\n"
@@ -1485,23 +2009,29 @@ def _author_sort_key(r: Reference) -> tuple[str, str, str]:
     return (_fold_accents(r.title).lower(), "", r.year)
 
 
-def format_references(refs: list[Reference], style: str, doi_required: bool = False) -> list[str]:
+def format_references(
+    refs: list[Reference],
+    style: str,
+    doi_required: bool = False,
+    include_doi: bool | None = None,
+) -> list[str]:
+    show_doi = doi_required if include_doi is None else include_doi
     if style in ("harvard", "apa"):
         ordered = sorted(refs, key=_author_sort_key)
-        return [format_harvard_apa(r, include_doi=doi_required, style=style) for r in ordered]
+        return [format_harvard_apa(r, include_doi=show_doi, style=style) for r in ordered]
     out: list[str] = []
     for i, r in enumerate(refs, 1):
         r.index = i
         if style == "gbt7714":
-            out.append(format_gbt7714(r, include_doi=doi_required))
+            out.append(format_gbt7714(r, include_doi=show_doi))
         elif style == "aiaa":
             out.append(format_aiaa(r))
         elif style == "elsevier-num":
-            out.append(format_elsevier_num(r, include_doi=doi_required))
+            out.append(format_elsevier_num(r, include_doi=show_doi))
         elif style == "ieee":
-            out.append(format_ieee(r, include_doi=doi_required))
+            out.append(format_ieee(r, include_doi=show_doi))
         else:
-            out.append(format_ieee(r, include_doi=doi_required))
+            out.append(format_ieee(r, include_doi=show_doi))
     return out
 
 
@@ -1587,6 +2117,10 @@ def write_references_docx(lines: list[str], out_path: Path, font_size_pt: float 
         zf.writestr("word/document.xml", ET.tostring(doc, encoding="utf-8", xml_declaration=True))
 
 
+def _escape_md_cell(text: str) -> str:
+    return (text or "").replace("|", r"\|").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+
+
 def render_audit_markdown(refs: list[Reference], style: str, journal_id: str = "") -> str:
     counts = {"VERIFIED": 0, "MISMATCH": 0, "HALLUCINATED": 0, "UNREACHABLE": 0, "UNCHECKED": 0}
     for r in refs:
@@ -1615,7 +2149,9 @@ def render_audit_markdown(refs: list[Reference], style: str, journal_id: str = "
     for r in refs:
         issues = "; ".join(r.diffs + r.lint_warnings) or "—"
         src = f" ({r.source_api})" if r.source_api else ""
-        lines.append(f"| {r.index} | {badge.get(r.status, r.status)} | {r.confidence:.2f} | {r.title or r.raw_text[:40]}{src} | {issues} |")
+        title_cell = _escape_md_cell(f"{r.title or r.raw_text[:40]}{src}")
+        issues_cell = _escape_md_cell(issues)
+        lines.append(f"| {r.index} | {badge.get(r.status, r.status)} | {r.confidence:.2f} | {title_cell} | {issues_cell} |")
     return "\n".join(lines) + "\n"
 
 
@@ -1643,6 +2179,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         raw_text = None
         if not args.file:
+            if hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
+                print(
+                    "[ERROR] No input provided. Pass --file <path> (e.g. refs.bib, refs.txt, paper.docx) "
+                    "or pipe references via stdin (e.g. cat refs.bib | python3 scripts/cite_guard.py).",
+                    file=sys.stderr,
+                )
+                return 1
             raw_text = sys.stdin.read()
             if not raw_text.strip():
                 print("[ERROR] Empty input. Provide --file or pipe references via stdin.", file=sys.stderr)
@@ -1654,26 +2197,27 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         style = args.style or "gbt7714"
-        doi_required = args.doi
+        doi_required = False
         journal_id = ""
         if args.journal:
             jp = resolve_journal_citation_preset(args.journal)
             journal_id = jp["id"]
             if not args.style:
                 style = jp["style"]
-            doi_required = doi_required or bool(jp.get("doi_required"))
+            doi_required = bool(jp.get("doi_required"))
+        include_doi = bool(args.doi or doi_required)
 
         if not args.offline:
             for r in refs:
                 verify_reference(r, enrich=not args.no_enrich)
 
         lint_references(refs, doi_required=doi_required)
-        formatted_lines = format_references(refs, style=style, doi_required=doi_required) if style != "bibtex" else []
+        formatted_lines = format_references(refs, style=style, include_doi=include_doi) if style != "bibtex" else []
         bib_text = format_bibtex_list(refs)
 
         if args.docx:
             heading = "参考文献" if style == "gbt7714" else "References"
-            out_lines = formatted_lines if formatted_lines else format_references(refs, style="gbt7714", doi_required=doi_required)
+            out_lines = formatted_lines if formatted_lines else format_references(refs, style="gbt7714", include_doi=include_doi)
             write_references_docx(out_lines, args.docx, heading=heading)
         if args.bib_out:
             args.bib_out.parent.mkdir(parents=True, exist_ok=True)
@@ -1691,7 +2235,7 @@ def main(argv: list[str] | None = None) -> int:
     unreachable = sum(1 for r in refs if r.status == "UNREACHABLE")
 
     if args.as_json:
-        payload = {
+        payload: dict[str, Any] = {
             "summary": {
                 "total": len(refs),
                 "verified": sum(1 for r in refs if r.status == "VERIFIED"),
@@ -1705,6 +2249,8 @@ def main(argv: list[str] | None = None) -> int:
             "formatted": formatted_lines,
             "references": [asdict(r) for r in refs],
         }
+        if style == "bibtex":
+            payload["bib_text"] = bib_text
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print(render_audit_markdown(refs, style=style, journal_id=journal_id))
