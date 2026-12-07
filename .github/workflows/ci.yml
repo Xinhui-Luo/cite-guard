@@ -30,6 +30,16 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: CLI smoke check
+        shell: python
         run: |
-          python scripts/cite_guard.py --help
-          python -c "import json, subprocess, sys; p = subprocess.run([sys.executable, 'scripts/cite_guard.py', '--offline', '--style', 'bibtex', '--json'], input='[1] R. E. Kalman, \"A New Approach to Linear Filtering,\" J. Basic Eng., 1960.\n', text=True, capture_output=True, check=True); data = json.loads(p.stdout); assert data['summary']['total'] == 1 and '@article' in data['bib_text']"
+          import json, subprocess, sys
+          subprocess.run([sys.executable, "scripts/cite_guard.py", "--help"], check=True)
+          p = subprocess.run(
+              [sys.executable, "scripts/cite_guard.py", "--offline", "--style", "bibtex", "--json"],
+              input='[1] R. E. Kalman, "A New Approach to Linear Filtering," J. Basic Eng., 1960.\n',
+              text=True,
+              capture_output=True,
+              check=True,
+          )
+          data = json.loads(p.stdout)
+          assert data["summary"]["total"] == 1 and "@article" in data["bib_text"], data
