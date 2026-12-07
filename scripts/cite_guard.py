@@ -1357,6 +1357,7 @@ def _lookup_arxiv(arxiv_id: str) -> dict[str, Any] | None:
         authors = [a.text.strip() for a in entry.findall("a:author/a:name", ns) if a.text]
         pub = entry.find("a:published", ns)
         year = (pub.text or "")[:4] if pub is not None else ""
+        base_arxiv_id = re.sub(r"v\d+$", "", norm, flags=re.IGNORECASE)
         return {
             "title": title,
             "authors": authors,
@@ -1365,7 +1366,7 @@ def _lookup_arxiv(arxiv_id: str) -> dict[str, Any] | None:
             "volume": "",
             "issue": "",
             "pages": "",
-            "doi": f"10.48550/arXiv.{re.sub(r'v\d+$', '', norm, flags=re.IGNORECASE)}",
+            "doi": f"10.48550/arXiv.{base_arxiv_id}",
             "publisher": "arXiv",
             "_source": "arxiv",
         }
