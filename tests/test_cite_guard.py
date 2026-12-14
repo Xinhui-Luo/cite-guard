@@ -1316,6 +1316,28 @@ Proof of Theorem 1 goes here.
         self.assertEqual(cite_guard.format_ieee(r_bare), '[5] J. Smith, "Title Only."')
         self.assertEqual(cite_guard.format_aiaa(r_bare), '[5] J. Smith, "Title Only."')
 
+    def test_skill_metadata_and_openai_yaml(self) -> None:
+        import re
+
+        root = Path(__file__).resolve().parent.parent
+        skill_txt = (root / "SKILL.md").read_text(encoding="utf-8")
+        m = re.match(r"^---\n(.*?)\n---\n", skill_txt, flags=re.DOTALL)
+        self.assertIsNotNone(m)
+        fm = m.group(1)
+        self.assertIn("name: cite-guard", fm)
+        desc = " ".join(
+            line.strip()
+            for line in fm.splitlines()
+            if not line.startswith("name:") and not line.startswith("description:")
+        )
+        self.assertGreaterEqual(len(desc), 40)
+        self.assertLessEqual(len(desc), 300)
+
+        oa_yaml = (root / "agents" / "openai.yaml").read_text(encoding="utf-8")
+        self.assertIn("display_name:", oa_yaml)
+        self.assertIn("$cite-guard", oa_yaml)
+        self.assertIn("allow_implicit_invocation:", oa_yaml)
+
 
 if __name__ == "__main__":
     unittest.main()

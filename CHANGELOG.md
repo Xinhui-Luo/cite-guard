@@ -5,6 +5,14 @@ All notable changes to `cite-guard` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-12-14
+
+### Improved
+- **GPT-6.3 Astra & OpenAI Codex Skill Compatibility (`SKILL.md`, `agents/openai.yaml`, `tests/test_cite_guard.py`)**:
+  - Tightened `SKILL.md` frontmatter `description` (559 → 245 chars) with front-loaded triggers to prevent skill-index truncation in Codex;
+  - Added official `agents/openai.yaml` metadata (`interface` + `policy.allow_implicit_invocation: true`) and explicit autonomous execution / user-override rules to avoid unnecessary approval pauses;
+  - Added `test_skill_metadata_and_openai_yaml` regression guard in `tests/test_cite_guard.py`.
+
 ## [1.1.1] - 2026-12-07
 
 ### Fixed

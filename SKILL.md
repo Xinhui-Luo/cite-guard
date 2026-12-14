@@ -1,13 +1,9 @@
 ---
 name: cite-guard
 description: >-
-  Verify academic references against Crossref, OpenAlex, and arXiv to catch AI-hallucinated
-  citations and metadata mismatches, enrich missing DOI/volume/issue/pages, lint formatting
-  issues (duplicates, Chinese full-width punctuation in English and Chinese refs), and export
-  publication-ready GB/T 7714-2015, IEEE, AIAA, Elsevier, Harvard/APA, clean BibTeX, or native
-  Word .docx (with hanging indent) — zero external dependencies and native --journal preset
-  integration. Use when the user asks to check, verify, de-hallucinate, clean, or format paper
-  references.
+  Verify academic references against Crossref, OpenAlex, and arXiv to catch hallucinated
+  citations and metadata mismatches, enrich DOI/vol/pages, lint formatting, and export
+  GB/T 7714, IEEE/AIAA/Elsevier/APA, BibTeX, or Word .docx (参考文献验真/防幻觉/排版).
 ---
 
 # cite-guard：参考文献防幻觉验真 + 期刊国标一键排版
@@ -96,9 +92,10 @@ python3 "<SKILL_DIR>/scripts/cite_guard.py" --file refs.bib --style bibtex --jso
   }
   ```
 
-## 交付要求
+## 执行边界与交付要求
 
-向用户汇报时始终包含：
-1. **核验统计摘要**（🟢 已验证 / 🟡 字段冲突 / 🔴 疑似幻觉 / 🟠 网络不可达 / ⚪ 离线未核验 条数）；
-2. **所有红灯/黄灯/橙灯条目清单与具体冲突字段、lint 告警**；
-3. **生成的 `.docx` / `.bib` / `audit.md` 路径**（若用户要求落盘）。
+- **自主执行到底（适配 GPT-6.3 / 现代推理模型）**：用户已提供 `.bib` / `.txt` / `.docx` 或参考文献文本时，直接运行 `cite_guard.py` 完成核验、lint 与导出（常规任务保持轻/中推理深度，勿派子智能体），**不在中途停下汇报计划或请示确认**；仅当目标路径将覆盖已有论文原稿或输入缺失时再询问。用户当轮显式指定的格式与开关优先于本 Skill 默认值。
+- **向用户汇报时始终包含**：
+  1. **核验统计摘要**（🟢 已验证 / 🟡 字段冲突 / 🔴 疑似幻觉 / 🟠 网络不可达 / ⚪ 离线未核验 条数）；
+  2. **所有红灯/黄灯/橙灯条目清单与具体冲突字段、lint 告警**；
+  3. **生成的 `.docx` / `.bib` / `audit.md` 路径**（若用户要求落盘）。

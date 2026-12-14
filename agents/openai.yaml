@@ -1,0 +1,8 @@
+interface:
+  display_name: "cite-guard (参考文献防幻觉验真)"
+  short_description: "零依赖参考文献验真、元数据补全与 GB/T 7714 / 期刊格式 Word 导出"
+  brand_color: "#059669"
+  default_prompt: "Use $cite-guard to verify references against Crossref/OpenAlex/arXiv, catch hallucinations, and format to GB/T 7714 or journal .docx."
+
+policy:
+  allow_implicit_invocation: true
